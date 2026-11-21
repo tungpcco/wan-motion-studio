@@ -568,10 +568,10 @@ def run_stage2_context_window_scail2_on_gpu(
             # Node 95: ModelSamplingSD3 [5]
             unet = ModelSamplingSD3().patch(unet, shift=float(flow_shift))[0]
 
-            # Node 329: WanContextWindowsManual (81/29 on H200/L40S; 49/17 on Dual-GPU 2xT4 matching proven 49-frame window of scail2_frames_preview.png with 2.4x faster sm_75 SDPA)
+            # Node 329: WanContextWindowsManual [81, 29] (100% matching workflow 2124218722919862274 on H200/L40S & Dual-GPU 2xT4)
             has_dual_gpu = torch.cuda.device_count() >= 2
-            ctx_len = 81 if not is_low_vram_gpu else (49 if has_dual_gpu else 33)
-            ctx_ovl = 29 if not is_low_vram_gpu else (17 if has_dual_gpu else 9)
+            ctx_len = 81 if (not is_low_vram_gpu or has_dual_gpu) else 33
+            ctx_ovl = 29 if (not is_low_vram_gpu or has_dual_gpu) else 9
             unet = WanContextWindowsManualNode.execute(
                 model=unet,
                 context_length=ctx_len,
@@ -616,8 +616,8 @@ def run_stage2_context_window_scail2_on_gpu(
 
                         def _make_chunked_ffn(fn):
                             def _ffn_fwd(y):
-                                if y.ndim == 3 and y.shape[1] > 16384:
-                                    outs = [fn(y[:, i : i + 16384, :]) for i in range(0, y.shape[1], 16384)]
+                                if y.ndim == 3 and y.shape[1] > 8192:
+                                    outs = [fn(y[:, i : i + 8192, :]) for i in range(0, y.shape[1], 8192)]
                                     return torch.cat(outs, dim=1)
                                 return fn(y)
 
@@ -925,15 +925,17 @@ def run_stage2_context_window_scail2_on_gpu(
                                 del x1_prev, s1_prev
                                 s1_prev = _to_cuda1(s0_curr)
                                 del s0_curr
+                                tot_s = max(1, len(model_options.get("transformer_options", {}).get("sample_sigmas", [0] * 9)) - 1)
                                 print(
-                                    f"   [DualGPU-Overlap] Step {ctx_handler._step + 1}/6 | Window {w}/{K} done ({time.time() - tw_p:.1f}s/win, cuda:0+cuda:1 100% lockstep)",
+                                    f"   [DualGPU-Overlap] Step {ctx_handler._step + 1}/{tot_s} | Window {w}/{K} done ({time.time() - tw_p:.1f}s/win, cuda:0+cuda:1 100% lockstep)",
                                     flush=True,
                                 )
                             x1_last, s1_prev = _enqueue_stage1_cuda1(s1_prev)
                             outputs[K - 1] = _finish_stage2_cuda0(x1_last, s1_prev)
                             del x1_last, s1_prev
+                        tot_s = max(1, len(model_options.get("transformer_options", {}).get("sample_sigmas", [0] * 9)) - 1)
                         print(
-                            f"✅ [DualGPU-Overlap] Step {ctx_handler._step + 1}/6 ({K} windows) COMPLETED in {time.time() - t_step0:.1f}s!",
+                            f"✅ [DualGPU-Overlap] Step {ctx_handler._step + 1}/{tot_s} ({K} windows) COMPLETED in {time.time() - t_step0:.1f}s!",
                             flush=True,
                         )
                         dm._pipe_mode = "replay"
