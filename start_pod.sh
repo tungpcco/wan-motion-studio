@@ -27,9 +27,10 @@ fi
 
 cd /workspace/wan-motion-studio
 
-# 2. Install Python dependencies directly into system Python (fast local NVMe, wheels cached on /workspace/.cache/pip)
+# 2. Install Pod Python dependencies (exclude runpod serverless SDK to avoid paramiko/cryptography Debian conflict)
+grep -vE '^runpod' /workspace/wan-motion-studio/requirements.txt > /tmp/pod_requirements.txt
 echo "[POD-INIT] Installing Python dependencies (--prefer-binary)..."
-pip install --prefer-binary -r /workspace/wan-motion-studio/requirements.txt "gradio>=5.29.0"
+pip install --prefer-binary -r /tmp/pod_requirements.txt "gradio>=5.29.0,<6.0.0"
 
 echo "[POD-INIT] Launching Wan Motion Studio (SCAIL-2 14B + SAM 3.1) on http://0.0.0.0:7860 ..."
 exec python3 -u /workspace/wan-motion-studio/app.py
