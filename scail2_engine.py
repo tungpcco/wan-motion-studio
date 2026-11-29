@@ -1,3 +1,4 @@
+import importlib.util
 import math
 import os
 import shutil
@@ -58,8 +59,38 @@ from huggingface_hub import hf_hub_download
 
 _SETUP_LOCK = threading.Lock()
 _SETUP_DONE = False
+_SAGE_ATTENTION_ACTIVE = False
 
 _WORKER_CACHE: Dict[str, Any] = {}
+
+
+def is_sage_attention_active() -> bool:
+    """Returns True if SageAttention was detected and enabled in ComfyUI."""
+    return bool(_SAGE_ATTENTION_ACTIVE)
+
+
+def _enable_sage_attention_if_available() -> bool:
+    """
+    Enables ComfyUI SageAttention before comfy attention modules are imported
+    when sageattention is installed and CUDA is available.
+    """
+    global _SAGE_ATTENTION_ACTIVE
+    if _SAGE_ATTENTION_ACTIVE:
+        return True
+    if not torch.cuda.is_available():
+        return False
+    if importlib.util.find_spec("sageattention") is None:
+        return False
+    try:
+        import comfy.cli_args
+
+        comfy.cli_args.args.use_sage_attention = True
+        _SAGE_ATTENTION_ACTIVE = True
+        print("[SCAIL2-OPT] SageAttention ENABLED (use_sage_attention=True).", flush=True)
+        return True
+    except BaseException as exc:
+        print(f"[SCAIL2-OPT] SageAttention check skipped: {exc}", flush=True)
+        return False
 
 
 def cleanup_old_temp_files(max_age_sec: int = 1800) -> int:
@@ -363,6 +394,7 @@ def run_stage1_sam3_and_text_on_gpu(
     setup_scail2_on_cpu()
     if str(COMFY_ROOT) not in sys.path:
         sys.path.insert(0, str(COMFY_ROOT))
+    _enable_sage_attention_if_available()
 
     import hashlib
     import comfy.model_management as mm
@@ -518,6 +550,7 @@ def run_stage2_context_window_scail2_on_gpu(
     setup_scail2_on_cpu()
     if str(COMFY_ROOT) not in sys.path:
         sys.path.insert(0, str(COMFY_ROOT))
+    _enable_sage_attention_if_available()
 
     import comfy.clip_vision
     import comfy.model_management as mm
@@ -546,7 +579,8 @@ def run_stage2_context_window_scail2_on_gpu(
         )
         is_ultra_low_vram_gpu = torch.cuda.is_available() and vram_gb < 20.0
         is_24gb_class_gpu = torch.cuda.is_available() and 20.0 <= vram_gb < 26.5
-        is_low_vram_gpu = torch.cuda.is_available() and vram_gb < 36.0
+        is_low_vram_gpu = torch.cuda.is_available() and vram_gb < 27.0
+        is_medium_vram_gpu = torch.cuda.is_available() and 27.0 <= vram_gb < 40.0
         if is_low_vram_gpu:
             mm.EXTRA_RESERVED_VRAM = int(1.6 * (1024 ** 3))
 
@@ -579,7 +613,7 @@ def run_stage2_context_window_scail2_on_gpu(
         pos_c = scail_cond[0]
         neg_c = scail_cond[1]
         lat_c = scail_cond[2]
-        if is_low_vram_gpu:
+        if is_low_vram_gpu or is_medium_vram_gpu:
             _WORKER_CACHE.pop("vae", None)
             del vae
         mm.unload_all_models()
@@ -1105,12 +1139,12 @@ def run_stage2_context_window_scail2_on_gpu(
             _WORKER_CACHE["vae"] = nodes.VAELoader().load_vae("wan_2.1_vae.safetensors")[0]
         vae = _WORKER_CACHE["vae"]
 
-        decode_tile = 512 if (is_low_vram_gpu and max(int(width), int(height)) >= 1024) else 768
+        decode_tile = 512 if ((is_low_vram_gpu or is_medium_vram_gpu) and max(int(width), int(height)) >= 1024) else 768
         print(
             f"[SCAIL2-GPU-Stage2] Running VAEDecodeTiled [{decode_tile}, 64, 4096, 4] on {total_frames} frames...",
             flush=True,
         )
-        # Node 351: VAEDecodeTiled [768, 64, 4096, 4] (512 tile on 24GB HD to avoid OOM)
+        # Node 351: VAEDecodeTiled [768, 64, 4096, 4] (512 tile on 24GB/32GB HD to avoid OOM)
         decoded_images = nodes.VAEDecodeTiled().decode(
             vae=vae,
             samples=sampled_latent,
@@ -1122,7 +1156,7 @@ def run_stage2_context_window_scail2_on_gpu(
         output_frames_uint8 = (
             torch.clamp(decoded_images.detach().cpu(), 0.0, 1.0).numpy() * 255.0
         ).astype(np.uint8)
-        if is_low_vram_gpu:
+        if is_low_vram_gpu or is_medium_vram_gpu:
             _WORKER_CACHE.pop("vae", None)
             del vae
             mm.unload_all_models()

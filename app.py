@@ -38,6 +38,7 @@ from scail2_engine import (
     decode_mp4_bytes_to_frames_uint8,
     encode_frames_uint8_to_mp4_bytes,
     encode_scail2_video_on_cpu,
+    is_sage_attention_active,
     prepare_scail2_inputs_on_cpu,
     run_scail2_comfy_pipeline_on_gpu,
     run_stage1_sam3_and_text_on_gpu,
@@ -71,10 +72,34 @@ MODAL_GPU_CHOICES = {
     "A10G (24 GB VRAM - ~$0.018/phút - Cho clip ngắn)": "A10G",
 }
 
-BACKEND_ZEROGPU = "⚡ ZeroGPU Nvidia H200 70GB (Miễn phí tích hợp sẵn trên Hugging Face Space)"
+def _resolve_local_backend_label() -> Tuple[str, str]:
+    if os.environ.get("SPACE_ID"):
+        return (
+            "⚡ ZeroGPU Nvidia H200 70GB (Miễn phí tích hợp sẵn trên Hugging Face Space)",
+            "Nvidia H200 (70 GB VRAM - ZeroGPU)",
+        )
+    if torch.cuda.is_available():
+        try:
+            gpu_name = torch.cuda.get_device_name(0)
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            return (
+                f"⚡ GPU Trực Tiếp Trên Pod ({gpu_name} — {vram_gb:.1f} GB VRAM)",
+                f"{gpu_name} ({vram_gb:.1f} GB VRAM - Local Pod)",
+            )
+        except Exception:
+            pass
+    return (
+        "⚡ GPU Cục Bộ (Chưa phát hiện CUDA)",
+        "Local CPU/GPU",
+    )
+
+
+BACKEND_ZEROGPU, LOCAL_GPU_DISPLAY_NAME = _resolve_local_backend_label()
 BACKEND_RUNPOD = "🚀 RunPod Serverless GPU (L40S 48GB / RTX 4090 / H100 — Khuyên dùng cho 9:16 HD)"
 BACKEND_TUNNEL = "🔥 Remote Dual-GPU Worker (2x T4 32GB VRAM / L4 Endpoint)"
 BACKEND_MODAL = "☁️ Modal.com Serverless GPU (Tặng $30/tháng - Có Khóa Tự Ngắt ở $28.00)"
+
+_LAST_LOCAL_TIMINGS: Dict[str, float] = {}
 
 TUNNEL_CONFIG_PATH = Path(tempfile.gettempdir()) / "wan_remote_worker.json"
 RUNPOD_CONFIG_PATH = Path(tempfile.gettempdir()) / "wan_runpod_credentials.json"
@@ -368,6 +393,7 @@ def run_scail2_on_h200_zerogpu(
     dpo_lora_strength: float,
     seed: int,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    t_s1 = time.time()
     stage1 = run_scail2_stage1_zerogpu(
         ref_image_np=ref_image_np,
         pose_video_np=pose_video_np,
@@ -378,6 +404,8 @@ def run_scail2_on_h200_zerogpu(
         sam3_image_prompt=sam3_image_prompt,
         sam3_max_objects=sam3_max_objects,
     )
+    _LAST_LOCAL_TIMINGS["stage1_sec"] = time.time() - t_s1
+    t_s2 = time.time()
     out_uint8 = run_scail2_stage2_zerogpu(
         ref_image_np=ref_image_np,
         pose_video_np=pose_video_np,
@@ -395,6 +423,7 @@ def run_scail2_on_h200_zerogpu(
         dpo_lora_strength=dpo_lora_strength,
         seed=seed,
     )
+    _LAST_LOCAL_TIMINGS["stage2_sec"] = time.time() - t_s2
     return out_uint8, stage1["sam3_mask_uint8"]
 
 
@@ -1045,7 +1074,8 @@ def generate_scail2_studio(
                 dpo_lora_strength=float(dpo_lora_strength),
                 seed=seed,
             )
-            backend_used = "Nvidia H200 (70 GB VRAM - ZeroGPU)"
+            sage_flag = "ON" if is_sage_attention_active() else "OFF"
+            backend_used = f"{LOCAL_GPU_DISPLAY_NAME} | SageAttention: {sage_flag}"
     except BaseException as gpu_err:
         import traceback
         tb_str = traceback.format_exc()
@@ -1081,13 +1111,19 @@ def generate_scail2_studio(
     updated_badge = format_budget_badge(float(modal_budget_cap), float(modal_manual_offset))
     mode_str = "Character Replace (替换 - Node 271=true)" if replace_mode else "Motion Transfer (迁移 - Node 271=false)"
 
+    stage_detail = ""
+    if compute_backend == BACKEND_ZEROGPU and _LAST_LOCAL_TIMINGS:
+        s1_t = _LAST_LOCAL_TIMINGS.get("stage1_sec", 0.0)
+        s2_t = _LAST_LOCAL_TIMINGS.get("stage2_sec", 0.0)
+        stage_detail = f" (Stage1 SAM3/Text: {s1_t:.1f}s | Stage2 Diffusion/VAE: {s2_t:.1f}s)"
+
     status_report = (
         f"✅ Hoàn tất tạo Video bằng SCAIL-2 14B + SAM 3.1 (Chuẩn Animaker.dev)!\n"
         f"• Chế độ: {mode_str}\n"
         f"• Nguồn GPU: {backend_used}\n"
         f"• {updated_badge}\n"
         f"• Kích thước: {target_w}x{target_h} @ {fps} FPS | Số frame: {num_frames} ({actual_duration:.1f}s)\n"
-        f"• Thời gian 16-vCPU (0s GPU): {cpu_prep_sec + cpu_post_sec:.1f}s | Thời gian GPU (SAM3 + SCAIL-2 14B): {gpu_infer_sec:.1f}s | Tổng: {total_sec:.1f}s\n"
+        f"• Thời gian CPU (0s GPU): {cpu_prep_sec + cpu_post_sec:.1f}s | Thời gian GPU: {gpu_infer_sec:.1f}s{stage_detail} | Tổng: {total_sec:.1f}s\n"
         f"• Seed: {seed}"
     )
     return final_video_path, mask_preview_path, status_report, seed, updated_badge
