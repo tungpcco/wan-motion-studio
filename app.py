@@ -270,7 +270,7 @@ def compute_scail2_gpu_duration(
     return max(90, min(240, est))
 
 
-@spaces.GPU(duration=15)
+@spaces.GPU(duration=60)
 def run_scail2_stage1_zerogpu(
     ref_image_np: np.ndarray,
     pose_video_np: np.ndarray,
@@ -293,7 +293,7 @@ def run_scail2_stage1_zerogpu(
     )
 
 
-@spaces.GPU(duration=48)
+@spaces.GPU(duration=300)
 def run_scail2_stage2_zerogpu(
     ref_image_np: np.ndarray,
     pose_video_np: np.ndarray,
