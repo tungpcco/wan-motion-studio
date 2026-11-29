@@ -1545,7 +1545,7 @@ with gr.Blocks(
 
 if __name__ == "__main__":
     _port = int(os.environ.get("GRADIO_SERVER_PORT", "7860"))
-    _share = (os.environ.get("GRADIO_SHARE", "1") == "1") and not bool(os.environ.get("SPACE_ID"))
+    _share = (os.environ.get("GRADIO_SHARE", "0") == "1") and not bool(os.environ.get("SPACE_ID"))
     demo.queue(max_size=32, default_concurrency_limit=1).launch(
         server_name="0.0.0.0",
         server_port=_port,
