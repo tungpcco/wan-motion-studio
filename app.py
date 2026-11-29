@@ -1,7 +1,18 @@
 import os
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
-import spaces  # MUST be imported before torch for ZeroGPU
+try:
+    import spaces  # MUST be imported before torch for ZeroGPU
+except ImportError:
+    class _DummySpaces:
+        @staticmethod
+        def GPU(*args, **kwargs):
+            def _decorator(fn):
+                return fn
+            return _decorator
+
+    spaces = _DummySpaces()
+
 import torch
 import datetime
 import io
@@ -20,9 +31,12 @@ import numpy as np
 import PIL.Image
 
 import base64
+import urllib.error
 import urllib.request
 import modal_worker
 from scail2_engine import (
+    decode_mp4_bytes_to_frames_uint8,
+    encode_frames_uint8_to_mp4_bytes,
     encode_scail2_video_on_cpu,
     prepare_scail2_inputs_on_cpu,
     run_scail2_comfy_pipeline_on_gpu,
@@ -58,10 +72,12 @@ MODAL_GPU_CHOICES = {
 }
 
 BACKEND_ZEROGPU = "⚡ ZeroGPU Nvidia H200 70GB (Miễn phí tích hợp sẵn trên Hugging Face Space)"
+BACKEND_RUNPOD = "🚀 RunPod Serverless GPU (L40S 48GB / RTX 4090 / H100 — Khuyên dùng cho 9:16 HD)"
 BACKEND_TUNNEL = "🔥 Remote Dual-GPU Worker (2x T4 32GB VRAM / L4 Endpoint)"
 BACKEND_MODAL = "☁️ Modal.com Serverless GPU (Tặng $30/tháng - Có Khóa Tự Ngắt ở $28.00)"
 
 TUNNEL_CONFIG_PATH = Path(tempfile.gettempdir()) / "wan_remote_worker.json"
+RUNPOD_CONFIG_PATH = Path(tempfile.gettempdir()) / "wan_runpod_credentials.json"
 
 
 def load_saved_tunnel_url() -> str:
@@ -118,8 +134,9 @@ def auto_stop_kaggle_gpu_worker(tunnel_url: str = "") -> str:
         pass
     return f"🛑 Đã gửi lệnh TẮT Remote GPU Worker ({u}) thành công!"
 
-# Pre-download all 7 official SCAIL-2 14B + SAM 3.1 models in background on 16-vCPU host
-threading.Thread(target=setup_scail2_on_cpu, daemon=True).start()
+# Pre-download all 7 official SCAIL-2 14B + SAM 3.1 models in background on HF Spaces
+if os.environ.get("SPACE_ID") or os.environ.get("SCAIL2_PREFETCH_ON_STARTUP") == "1":
+    threading.Thread(target=setup_scail2_on_cpu, daemon=True).start()
 
 
 # ==============================================================================
@@ -638,6 +655,198 @@ def run_scail2_on_modal_cloud(
 
 
 # ==============================================================================
+# 3B. RUNPOD SERVERLESS GPU RUNNER (L40S / RTX 4090 / H100)
+# ==============================================================================
+def load_saved_runpod_creds() -> Tuple[str, str]:
+    api_key = os.environ.get("RUNPOD_API_KEY", "").strip()
+    endpoint_id = os.environ.get("RUNPOD_ENDPOINT_ID", "").strip()
+    if api_key and endpoint_id:
+        return api_key, endpoint_id
+    if RUNPOD_CONFIG_PATH.exists():
+        try:
+            data = json.loads(RUNPOD_CONFIG_PATH.read_text(encoding="utf-8"))
+            return (
+                api_key or data.get("api_key", "").strip(),
+                endpoint_id or data.get("endpoint_id", "").strip(),
+            )
+        except Exception:
+            pass
+    return api_key, endpoint_id
+
+
+def save_runpod_creds(api_key: str, endpoint_id: str) -> None:
+    k = (api_key or "").strip()
+    ep = (endpoint_id or "").strip()
+    if k and ep:
+        os.environ["RUNPOD_API_KEY"] = k
+        os.environ["RUNPOD_ENDPOINT_ID"] = ep
+        RUNPOD_CONFIG_PATH.write_text(
+            json.dumps({"api_key": k, "endpoint_id": ep}),
+            encoding="utf-8",
+        )
+
+
+def resolve_runpod_creds(api_key: str, endpoint_id: str) -> Tuple[str, str]:
+    k = (api_key or "").strip()
+    ep = (endpoint_id or "").strip()
+    if not (k and ep):
+        saved_k, saved_ep = load_saved_runpod_creds()
+        k = k or saved_k
+        ep = ep or saved_ep
+    if not (k and ep):
+        raise gr.Error(
+            "Bạn chưa nhập RunPod API Key (rpa_...) và Endpoint ID! "
+            "Hãy vào RunPod Console -> Serverless -> Endpoints để lấy thông tin."
+        )
+    save_runpod_creds(k, ep)
+    return k, ep
+
+
+def check_runpod_endpoint_status(api_key: str, endpoint_id: str) -> str:
+    k, ep = resolve_runpod_creds(api_key, endpoint_id)
+    url = f"https://api.runpod.ai/v2/{ep}/health"
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {k}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="ignore")
+        raise gr.Error(f"Lỗi kiểm tra RunPod Endpoint ({e.code}): {body}")
+    except Exception as e:
+        raise gr.Error(f"Không thể kết nối RunPod API: {e}")
+
+    workers = data.get("workers", {})
+    jobs = data.get("jobs", {})
+    return (
+        f"🟢 Kết nối thành công RunPod Serverless Endpoint `{ep}`!\n"
+        f"• Workers: idle={workers.get('idle', 0)}, ready={workers.get('ready', 0)}, "
+        f"running={workers.get('running', 0)}, initializing={workers.get('initializing', 0)}\n"
+        f"• Jobs: inQueue={jobs.get('inQueue', 0)}, inProgress={jobs.get('inProgress', 0)}, "
+        f"completed={jobs.get('completed', 0)}, failed={jobs.get('failed', 0)}"
+    )
+
+
+def run_scail2_on_runpod_serverless(
+    api_key: str,
+    endpoint_id: str,
+    ref_image_np: np.ndarray,
+    pose_video_np: np.ndarray,
+    prompt: str,
+    negative_prompt: str,
+    width: int,
+    height: int,
+    fps: int,
+    replace_mode: bool,
+    sam3_video_prompt: str,
+    sam3_image_prompt: str,
+    sam3_max_objects: int,
+    pose_strength: float,
+    turbo_mode: bool,
+    steps: int,
+    cfg: float,
+    flow_shift: float,
+    distill_lora_strength: float,
+    dpo_lora_strength: float,
+    seed: int,
+) -> Tuple[np.ndarray, np.ndarray, str]:
+    k, ep = resolve_runpod_creds(api_key, endpoint_id)
+
+    ref_uint8 = (np.clip(ref_image_np[0], 0.0, 1.0) * 255.0).astype(np.uint8)
+    ref_buf = io.BytesIO()
+    PIL.Image.fromarray(ref_uint8).save(ref_buf, format="PNG")
+    ref_b64 = base64.b64encode(ref_buf.getvalue()).decode("ascii")
+
+    pose_uint8 = (np.clip(pose_video_np, 0.0, 1.0) * 255.0).astype(np.uint8)
+    pose_mp4_bytes = encode_frames_uint8_to_mp4_bytes(pose_uint8, fps=int(fps), crf=16)
+    pose_mp4_b64 = base64.b64encode(pose_mp4_bytes).decode("ascii")
+
+    payload = json.dumps(
+        {
+            "input": {
+                "ref_image_png_b64": ref_b64,
+                "pose_video_mp4_b64": pose_mp4_b64,
+                "prompt": prompt,
+                "negative_prompt": negative_prompt,
+                "width": int(width),
+                "height": int(height),
+                "target_fps": int(fps),
+                "replace_mode": bool(replace_mode),
+                "sam3_video_prompt": sam3_video_prompt,
+                "sam3_image_prompt": sam3_image_prompt,
+                "sam3_max_objects": int(sam3_max_objects),
+                "pose_strength": float(pose_strength),
+                "turbo_mode": bool(turbo_mode),
+                "steps": int(steps),
+                "cfg": float(cfg),
+                "flow_shift": float(flow_shift),
+                "distill_lora_strength": float(distill_lora_strength),
+                "dpo_lora_strength": float(dpo_lora_strength),
+                "seed": int(seed),
+            }
+        }
+    ).encode("utf-8")
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {k}",
+    }
+    req = urllib.request.Request(
+        f"https://api.runpod.ai/v2/{ep}/run",
+        data=payload,
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            sub_data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="ignore")
+        raise gr.Error(f"Lỗi gửi Job lên RunPod ({e.code}): {body}")
+
+    job_id = sub_data.get("id")
+    if not job_id:
+        raise RuntimeError(f"RunPod không trả về job_id: {sub_data}")
+
+    out_data: Optional[Dict[str, Any]] = None
+    for _ in range(600):
+        time.sleep(3)
+        poll_req = urllib.request.Request(
+            f"https://api.runpod.ai/v2/{ep}/status/{job_id}",
+            headers={"Authorization": f"Bearer {k}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(poll_req, timeout=30) as p_resp:
+            p_data = json.loads(p_resp.read().decode("utf-8"))
+        status = p_data.get("status")
+        if status == "COMPLETED":
+            out_data = p_data.get("output") or {}
+            break
+        if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+            raise RuntimeError(f"RunPod job {status}: {p_data.get('error') or p_data}")
+
+    if out_data is None:
+        raise RuntimeError("RunPod Serverless job timeout sau 30 phút.")
+    if not out_data.get("ok", True) or "output_video_mp4_b64" not in out_data:
+        raise RuntimeError(f"RunPod worker lỗi: {out_data}")
+
+    out_mp4_bytes = base64.b64decode(out_data["output_video_mp4_b64"])
+    out_frames = decode_mp4_bytes_to_frames_uint8(out_mp4_bytes)
+
+    if out_data.get("mask_video_mp4_b64"):
+        mask_mp4_bytes = base64.b64decode(out_data["mask_video_mp4_b64"])
+        mask_frames = decode_mp4_bytes_to_frames_uint8(mask_mp4_bytes)
+    else:
+        mask_frames = np.zeros_like(out_frames)
+
+    gpu_name = out_data.get("gpu_name", "RunPod GPU")
+    return out_frames, mask_frames, f"RunPod Serverless ({gpu_name}, Endpoint: {ep})"
+
+
+# ==============================================================================
 # 4. MAIN SCAIL-2 + SAM 3.1 ORCHESTRATOR (100% MATCHING ANIMAKER.DEV)
 # ==============================================================================
 def generate_scail2_studio(
@@ -671,6 +880,8 @@ def generate_scail2_studio(
     modal_gpu_label: str,
     modal_budget_cap: float,
     modal_manual_offset: float,
+    runpod_api_key: str,
+    runpod_endpoint_id: str,
 ) -> Tuple[str, str, str, int, str]:
     t0 = time.time()
     if ref_image is None:
@@ -694,9 +905,10 @@ def generate_scail2_studio(
     )
     fps = int(target_fps)
 
-    # --- STEP 1: Ensure SCAIL-2 + SAM 3.1 models are downloaded on 16-vCPU (0s GPU) ---
+    # --- STEP 1: Prepare inputs on CPU (and ensure models on local host if using ZeroGPU) ---
     t_cpu_start = time.time()
-    setup_scail2_on_cpu()
+    if compute_backend == BACKEND_ZEROGPU:
+        setup_scail2_on_cpu()
 
     ref_image_np, pose_video_np, num_frames, actual_duration, target_w, target_h = prepare_scail2_inputs_on_cpu(
         ref_image=ref_image,
@@ -709,14 +921,38 @@ def generate_scail2_studio(
     )
     cpu_prep_sec = time.time() - t_cpu_start
 
-    # --- STEP 2: Run SCAIL-2 14B + SAM 3.1 on GPU (H200 70GB, Kaggle 2x T4 Tunnel, or Modal.com) ---
+    # --- STEP 2: Run SCAIL-2 14B + SAM 3.1 on GPU (RunPod, H200 70GB, Kaggle 2x T4 Tunnel, or Modal.com) ---
     t_gpu_start = time.time()
     out_frames_uint8 = None
     mask_frames_uint8 = None
     backend_used = ""
 
     try:
-        if compute_backend == BACKEND_TUNNEL:
+        if compute_backend == BACKEND_RUNPOD:
+            out_frames_uint8, mask_frames_uint8, backend_used = run_scail2_on_runpod_serverless(
+                api_key=runpod_api_key,
+                endpoint_id=runpod_endpoint_id,
+                ref_image_np=ref_image_np,
+                pose_video_np=pose_video_np,
+                prompt=prompt.strip(),
+                negative_prompt=(negative_prompt or "bad video").strip(),
+                width=target_w,
+                height=target_h,
+                fps=fps,
+                replace_mode=replace_mode,
+                sam3_video_prompt=sam3_video_prompt,
+                sam3_image_prompt=sam3_image_prompt,
+                sam3_max_objects=int(sam3_max_objects),
+                pose_strength=float(pose_strength),
+                turbo_mode=bool(turbo_mode),
+                steps=int(steps),
+                cfg=float(cfg),
+                flow_shift=float(flow_shift),
+                distill_lora_strength=float(distill_lora_strength),
+                dpo_lora_strength=float(dpo_lora_strength),
+                seed=seed,
+            )
+        elif compute_backend == BACKEND_TUNNEL:
             out_frames_uint8, mask_frames_uint8, backend_used = run_scail2_on_kaggle_tunnel(
                 tunnel_url=tunnel_url,
                 ref_image_np=ref_image_np,
@@ -902,6 +1138,31 @@ CUSTOM_CSS = """
 
 _init_tid, _init_tsec = load_saved_modal_creds()
 _init_tunnel_url = load_saved_tunnel_url()
+_init_rp_key, _init_rp_ep = load_saved_runpod_creds()
+
+POSTMAN_SAMPLE_JSON = """{
+  "input": {
+    "ref_image_url": "https://example.com/character.png",
+    "driving_video_url": "https://example.com/dance.mp4",
+    "prompt": "一个女人在跳舞",
+    "negative_prompt": "bad video",
+    "width": 704,
+    "height": 1248,
+    "target_fps": 24,
+    "start_sec": 0.0,
+    "duration_sec": 10.0,
+    "replace_mode": false,
+    "steps": 8,
+    "cfg": 1.0,
+    "pose_strength": 0.8,
+    "flow_shift": 5.0,
+    "distill_lora_strength": 0.65,
+    "dpo_lora_strength": 1.0,
+    "keep_audio": true,
+    "hd_upscale_sharpen": true,
+    "seed": 42
+  }
+}"""
 
 with gr.Blocks(
     title="SCAIL-2 14B + SAM 3.1 Motion Studio (Chuẩn 100% Animaker.dev)",
@@ -935,6 +1196,7 @@ with gr.Blocks(
                 label="🔥 Nguồn GPU Chạy SCAIL-2 14B + SAM 3.1",
                 choices=[
                     BACKEND_ZEROGPU,
+                    BACKEND_RUNPOD,
                     BACKEND_TUNNEL,
                     BACKEND_MODAL,
                 ],
@@ -1131,6 +1393,35 @@ with gr.Blocks(
                         scale=2,
                     )
 
+            with gr.Accordion("🚀 Tích hợp RunPod Serverless GPU (L40S / RTX 4090 / H100) & Mẫu Postman API", open=False):
+                with gr.Row():
+                    runpod_api_key_input = gr.Textbox(
+                        label="🔑 RunPod API Key (rpa_...)",
+                        value=_init_rp_key,
+                        type="password",
+                        scale=2,
+                    )
+                    runpod_endpoint_id_input = gr.Textbox(
+                        label="🆔 RunPod Endpoint ID",
+                        value=_init_rp_ep,
+                        placeholder="vd: abc123xyz456",
+                        scale=2,
+                    )
+                    runpod_check_btn = gr.Button(
+                        "🔍 Kiểm tra kết nối RunPod Serverless",
+                        variant="secondary",
+                        scale=1,
+                    )
+                gr.Markdown(
+                    "**Gọi trực tiếp bằng Postman / REST API:** `POST https://api.runpod.ai/v2/<ENDPOINT_ID>/run` "
+                    "(Header `Authorization: Bearer <RUNPOD_API_KEY>`) -> Poll `GET .../status/<JOB_ID>`:"
+                )
+                gr.Code(
+                    value=POSTMAN_SAMPLE_JSON,
+                    language="json",
+                    label="📋 Mẫu Body JSON chuẩn 9:16 HD (704x1248) cho Postman",
+                )
+
             generate_btn = gr.Button(
                 "🚀 Tạo Video Motion (SCAIL-2 14B + SAM 3.1 — Chuẩn Animaker.dev)",
                 variant="primary",
@@ -1205,6 +1496,13 @@ with gr.Blocks(
         api_name="deploy_modal_worker",
     )
 
+    runpod_check_btn.click(
+        fn=check_runpod_endpoint_status,
+        inputs=[runpod_api_key_input, runpod_endpoint_id_input],
+        outputs=[status_box],
+        api_name="check_runpod_endpoint",
+    )
+
     generate_btn.click(
         fn=generate_scail2_studio,
         inputs=[
@@ -1238,10 +1536,12 @@ with gr.Blocks(
             modal_gpu_input,
             modal_budget_cap_input,
             modal_manual_offset_input,
+            runpod_api_key_input,
+            runpod_endpoint_id_input,
         ],
         outputs=[output_video, preview_mask_video, status_box, seed_input, modal_budget_status_box],
         api_name="generate_motion",
     )
 
 if __name__ == "__main__":
-    demo.queue(max_size=16).launch(server_name="0.0.0.0", server_port=7860, show_error=True)
+    demo.queue(max_size=32, default_concurrency_limit=1).launch(server_name="0.0.0.0", server_port=7860, show_error=True)

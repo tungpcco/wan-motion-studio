@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.venv/
+venv/
+*.npz
+*.mp4
+*.log
+.DS_Store
+wan_modal_credentials.json
+wan_modal_budget_ledger.json
+wan_remote_worker.json
+wan_runpod_credentials.json

@@ -33,3 +33,4 @@ imageio
 imageio-ffmpeg
 numpy>=1.25.0
 requests
+runpod>=1.7.0

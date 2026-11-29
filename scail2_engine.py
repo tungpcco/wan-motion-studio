@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,13 +14,79 @@ import cv2
 import numpy as np
 import PIL.Image
 import torch
+
+
+def _resolve_comfy_and_cache_paths() -> Tuple[Path, Optional[Path]]:
+    """
+    Resolves ComfyUI root and Hugging Face cache paths.
+    Priority:
+      1. Explicit RUNPOD_VOLUME_PATH, /runpod-volume (Serverless), or /workspace (RunPod Pod) if writable.
+      2. Explicit COMFY_ROOT env var.
+      3. Pre-cloned /opt/ComfyUI baked into Docker image.
+      4. Fallback to /tmp/ComfyUI.
+    """
+    candidates: List[str] = []
+    vol_env = os.environ.get("RUNPOD_VOLUME_PATH", "").strip()
+    if vol_env:
+        candidates.append(vol_env)
+    candidates.extend(["/runpod-volume", "/workspace"])
+
+    for cand in candidates:
+        vol_path = Path(cand)
+        if vol_path.exists() and os.access(str(vol_path), os.W_OK):
+            hf_cache = vol_path / "hf_cache"
+            hf_cache.mkdir(parents=True, exist_ok=True)
+            os.environ["HF_HOME"] = str(hf_cache)
+            comfy_env = os.environ.get("COMFY_ROOT", "").strip()
+            comfy_root = Path(comfy_env) if comfy_env else (vol_path / "ComfyUI")
+            return comfy_root, hf_cache
+
+    comfy_env = os.environ.get("COMFY_ROOT", "").strip()
+    if comfy_env:
+        return Path(comfy_env), None
+
+    opt_comfy = Path("/opt/ComfyUI")
+    if (opt_comfy / "nodes.py").exists() and os.access(str(opt_comfy), os.W_OK):
+        return opt_comfy, None
+
+    return Path("/tmp/ComfyUI"), None
+
+
+COMFY_ROOT, _RESOLVED_HF_CACHE = _resolve_comfy_and_cache_paths()
+
 from huggingface_hub import hf_hub_download
 
-COMFY_ROOT = Path("/tmp/ComfyUI")
 _SETUP_LOCK = threading.Lock()
 _SETUP_DONE = False
 
 _WORKER_CACHE: Dict[str, Any] = {}
+
+
+def cleanup_old_temp_files(max_age_sec: int = 1800) -> int:
+    """
+    Removes expired Stage 1 .npz caches and old rendered .mp4 outputs in temp dir
+    so long-lived Serverless containers never run out of /tmp disk space.
+    """
+    now = time.time()
+    removed = 0
+    tmp_dir = Path(tempfile.gettempdir())
+    for p in tmp_dir.glob("scail2_stage1_*.npz"):
+        try:
+            if now - p.stat().st_mtime > max_age_sec:
+                p.unlink(missing_ok=True)
+                removed += 1
+        except Exception:
+            pass
+    out_dir = tmp_dir / "scail2_outputs"
+    if out_dir.exists():
+        for p in out_dir.glob("*"):
+            try:
+                if p.is_file() and (now - p.stat().st_mtime > max_age_sec):
+                    p.unlink(missing_ok=True)
+                    removed += 1
+            except Exception:
+                pass
+    return removed
 
 # Exact 7 official SCAIL-2 + SAM 3.1 models from Comfy-Org & Kijai (matching rh_dump.json)
 SCAIL2_MODELS = [
@@ -79,22 +146,30 @@ def setup_scail2_on_cpu() -> None:
     with _SETUP_LOCK:
         if _SETUP_DONE:
             return
+        cleanup_old_temp_files()
         t0 = time.time()
+        opt_comfy = Path("/opt/ComfyUI")
         if not (COMFY_ROOT / "nodes.py").exists():
-            print("[SCAIL2-CPU] Cloning official comfyanonymous/ComfyUI master...", flush=True)
-            if COMFY_ROOT.exists():
-                shutil.rmtree(COMFY_ROOT, ignore_errors=True)
-            subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "--depth",
-                    "1",
-                    "https://github.com/comfyanonymous/ComfyUI.git",
-                    str(COMFY_ROOT),
-                ],
-                check=True,
-            )
+            if COMFY_ROOT != opt_comfy and (opt_comfy / "nodes.py").exists():
+                print(f"[SCAIL2-CPU] Copying pre-cloned ComfyUI from {opt_comfy} -> {COMFY_ROOT}...", flush=True)
+                if COMFY_ROOT.exists():
+                    shutil.rmtree(COMFY_ROOT, ignore_errors=True)
+                shutil.copytree(opt_comfy, COMFY_ROOT, symlinks=True)
+            else:
+                print(f"[SCAIL2-CPU] Cloning official comfyanonymous/ComfyUI master -> {COMFY_ROOT}...", flush=True)
+                if COMFY_ROOT.exists():
+                    shutil.rmtree(COMFY_ROOT, ignore_errors=True)
+                subprocess.run(
+                    [
+                        "git",
+                        "clone",
+                        "--depth",
+                        "1",
+                        "https://github.com/comfyanonymous/ComfyUI.git",
+                        str(COMFY_ROOT),
+                    ],
+                    check=True,
+                )
 
         models_root = COMFY_ROOT / "models"
         for repo_id, repo_file, category, target_name in SCAIL2_MODELS:
@@ -464,10 +539,14 @@ def run_stage2_context_window_scail2_on_gpu(
     base_negative = [[torch.from_numpy(stage1_data["neg_tensor_np"]).float(), {}]]
 
     with torch.inference_mode():
-        is_low_vram_gpu = (
-            torch.cuda.is_available()
-            and torch.cuda.get_device_properties(0).total_memory < 20 * (1024 ** 3)
+        vram_gb = (
+            torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            if torch.cuda.is_available()
+            else 0.0
         )
+        is_ultra_low_vram_gpu = torch.cuda.is_available() and vram_gb < 20.0
+        is_24gb_class_gpu = torch.cuda.is_available() and 20.0 <= vram_gb < 26.5
+        is_low_vram_gpu = torch.cuda.is_available() and vram_gb < 36.0
         if is_low_vram_gpu:
             mm.EXTRA_RESERVED_VRAM = int(1.6 * (1024 ** 3))
 
@@ -568,10 +647,15 @@ def run_stage2_context_window_scail2_on_gpu(
             # Node 95: ModelSamplingSD3 [5]
             unet = ModelSamplingSD3().patch(unet, shift=float(flow_shift))[0]
 
-            # Node 329: WanContextWindowsManual [81, 29] (100% matching workflow 2124218722919862274 on H200/L40S & Dual-GPU 2xT4)
+            # Node 329: WanContextWindowsManual [81, 29] (81/29 on 32GB/48GB/80GB; 61/21 on 24GB HD; 33/9 on 16GB)
             has_dual_gpu = torch.cuda.device_count() >= 2
-            ctx_len = 81 if (not is_low_vram_gpu or has_dual_gpu) else 33
-            ctx_ovl = 29 if (not is_low_vram_gpu or has_dual_gpu) else 9
+            is_hd_res = (int(width) * int(height)) >= (700 * 1200)
+            if is_ultra_low_vram_gpu and not has_dual_gpu:
+                ctx_len, ctx_ovl = 33, 9
+            elif is_24gb_class_gpu and is_hd_res and not has_dual_gpu:
+                ctx_len, ctx_ovl = 61, 21
+            else:
+                ctx_len, ctx_ovl = 81, 29
             unet = WanContextWindowsManualNode.execute(
                 model=unet,
                 context_length=ctx_len,
@@ -586,7 +670,7 @@ def run_stage2_context_window_scail2_on_gpu(
             )[0]
 
             # Dual-GPU Single-Thread Async Hardware Overlap across cuda:0 (blocks 0..17) + cuda:1 (blocks 18..39)
-            if is_low_vram_gpu and torch.cuda.device_count() >= 2:
+            if is_ultra_low_vram_gpu and torch.cuda.device_count() >= 2:
                 import comfy.ldm.common_dit
                 from comfy.ldm.wan.model import sinusoidal_embedding_1d
 
@@ -1021,12 +1105,16 @@ def run_stage2_context_window_scail2_on_gpu(
             _WORKER_CACHE["vae"] = nodes.VAELoader().load_vae("wan_2.1_vae.safetensors")[0]
         vae = _WORKER_CACHE["vae"]
 
-        print(f"[SCAIL2-GPU-Stage2] Running VAEDecodeTiled [768, 64, 4096, 4] on {total_frames} frames...", flush=True)
-        # Node 351: VAEDecodeTiled [768, 64, 4096, 4]
+        decode_tile = 512 if (is_low_vram_gpu and max(int(width), int(height)) >= 1024) else 768
+        print(
+            f"[SCAIL2-GPU-Stage2] Running VAEDecodeTiled [{decode_tile}, 64, 4096, 4] on {total_frames} frames...",
+            flush=True,
+        )
+        # Node 351: VAEDecodeTiled [768, 64, 4096, 4] (512 tile on 24GB HD to avoid OOM)
         decoded_images = nodes.VAEDecodeTiled().decode(
             vae=vae,
             samples=sampled_latent,
-            tile_size=768,
+            tile_size=decode_tile,
             overlap=64,
             temporal_size=4096,
             temporal_overlap=4,
@@ -1106,9 +1194,9 @@ def encode_scail2_video_on_cpu(
 ) -> str:
     out_dir = Path(tempfile.gettempdir()) / "scail2_outputs"
     out_dir.mkdir(parents=True, exist_ok=True)
-    ts = int(time.time() * 1000)
-    raw_mp4 = str(out_dir / f"{prefix}_raw_{ts}.mp4")
-    final_mp4 = str(out_dir / f"{prefix}_{ts}.mp4")
+    uid = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+    raw_mp4 = str(out_dir / f"{prefix}_raw_{uid}.mp4")
+    final_mp4 = str(out_dir / f"{prefix}_{uid}.mp4")
 
     h, w = frames_uint8.shape[1:3]
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -1200,3 +1288,107 @@ def encode_scail2_video_on_cpu(
     if res.returncode == 0 and os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 1024:
         return final_mp4
     return raw_mp4
+
+
+def encode_frames_uint8_to_mp4_bytes(
+    frames_uint8: np.ndarray,
+    fps: int = 24,
+    crf: int = 17,
+) -> bytes:
+    """
+    Compresses an (N, H, W, 3) uint8 RGB array into H.264 MP4 bytes so
+    RunPod Serverless payloads stay well under the 10MB/20MB JSON limit.
+    """
+    if frames_uint8.ndim != 4 or frames_uint8.shape[0] == 0:
+        raise ValueError("frames_uint8 must have shape (N, H, W, 3) with N > 0")
+    frames_uint8 = np.ascontiguousarray(frames_uint8, dtype=np.uint8)
+    _, h, w, _ = frames_uint8.shape
+
+    fd, tmp_mp4 = tempfile.mkstemp(suffix=".mp4", prefix="scail2_tx_")
+    os.close(fd)
+    try:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-s",
+                f"{w}x{h}",
+                "-pix_fmt",
+                "rgb24",
+                "-r",
+                str(int(fps)),
+                "-i",
+                "-",
+                "-c:v",
+                "libx264",
+                "-crf",
+                str(int(crf)),
+                "-preset",
+                "fast",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                tmp_mp4,
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            _, stderr_bytes = proc.communicate(input=frames_uint8.tobytes())
+            if proc.returncode != 0 or not os.path.exists(tmp_mp4) or os.path.getsize(tmp_mp4) == 0:
+                raise RuntimeError(f"ffmpeg encode failed: {stderr_bytes.decode('utf-8', errors='ignore')}")
+        else:
+            import imageio
+
+            writer = imageio.get_writer(tmp_mp4, fps=int(fps), codec="libx264", quality=9)
+            for f in frames_uint8:
+                writer.append_data(f)
+            writer.close()
+
+        return Path(tmp_mp4).read_bytes()
+    finally:
+        try:
+            os.remove(tmp_mp4)
+        except OSError:
+            pass
+
+
+def decode_mp4_bytes_to_frames_uint8(mp4_bytes: bytes) -> np.ndarray:
+    """
+    Decodes H.264 MP4 bytes back into an (N, H, W, 3) uint8 RGB numpy array.
+    """
+    if not mp4_bytes:
+        raise ValueError("Empty MP4 bytes")
+    fd, tmp_mp4 = tempfile.mkstemp(suffix=".mp4", prefix="scail2_rx_")
+    os.close(fd)
+    try:
+        Path(tmp_mp4).write_bytes(mp4_bytes)
+        cap = cv2.VideoCapture(tmp_mp4)
+        frames: List[np.ndarray] = []
+        if cap.isOpened():
+            while True:
+                ok, frame_bgr = cap.read()
+                if not ok or frame_bgr is None:
+                    break
+                frames.append(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+            cap.release()
+        if frames:
+            return np.stack(frames, axis=0).astype(np.uint8)
+
+        import imageio.v3 as iio
+
+        arr = iio.imread(tmp_mp4, plugin="pyav")
+        return np.asarray(arr, dtype=np.uint8)
+    finally:
+        try:
+            os.remove(tmp_mp4)
+        except OSError:
+            pass
