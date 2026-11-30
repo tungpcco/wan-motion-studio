@@ -1225,12 +1225,27 @@ def encode_scail2_video_on_cpu(
     keep_audio: bool = True,
     hd_upscale_sharpen: bool = True,
     prefix: str = "Wan21_SCAIL2",
+    save_to_workspace: bool = False,
 ) -> str:
     out_dir = Path(tempfile.gettempdir()) / "scail2_outputs"
     out_dir.mkdir(parents=True, exist_ok=True)
     uid = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
     raw_mp4 = str(out_dir / f"{prefix}_raw_{uid}.mp4")
     final_mp4 = str(out_dir / f"{prefix}_{uid}.mp4")
+
+    def _maybe_persist_to_workspace(src_path: str) -> str:
+        if save_to_workspace:
+            ws_root = Path("/workspace")
+            if ws_root.exists() and os.access(str(ws_root), os.W_OK):
+                try:
+                    ws_out = ws_root / "outputs"
+                    ws_out.mkdir(parents=True, exist_ok=True)
+                    dst = ws_out / Path(src_path).name
+                    shutil.copy2(src_path, str(dst))
+                    print(f"[Node 358] Saved persistent copy -> {dst}", flush=True)
+                except Exception as exc:
+                    print(f"[Node 358] Failed to copy to /workspace/outputs: {exc}", flush=True)
+        return src_path
 
     h, w = frames_uint8.shape[1:3]
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -1240,7 +1255,7 @@ def encode_scail2_video_on_cpu(
         for f in frames_uint8:
             writer.append_data(f)
         writer.close()
-        return final_mp4
+        return _maybe_persist_to_workspace(final_mp4)
 
     vf_filters = []
     if hd_upscale_sharpen:
@@ -1290,7 +1305,7 @@ def encode_scail2_video_on_cpu(
     proc.communicate(input=frames_uint8.tobytes())
 
     if not keep_audio or not driving_video_path:
-        return raw_mp4
+        return _maybe_persist_to_workspace(raw_mp4)
 
     mux_cmd = [
         ffmpeg_bin,
@@ -1320,8 +1335,120 @@ def encode_scail2_video_on_cpu(
     ]
     res = subprocess.run(mux_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if res.returncode == 0 and os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 1024:
-        return final_mp4
-    return raw_mp4
+        return _maybe_persist_to_workspace(final_mp4)
+    return _maybe_persist_to_workspace(raw_mp4)
+
+
+def interpolate_frames_2x(frames_uint8: np.ndarray) -> np.ndarray:
+    """
+    Node 356: 2x Frame Interpolation (e.g., 16 FPS 81 frames -> 32 FPS 161 frames),
+    preserving exact video duration (2*N - 1 frames).
+    Uses GPU RAFT-Small optical flow when CUDA is available, falling back to CPU OpenCV DIS.
+    """
+    if frames_uint8.ndim != 4 or frames_uint8.shape[0] < 2:
+        return frames_uint8
+
+    t0 = time.time()
+    n, h, w, _ = frames_uint8.shape
+    mid_frames: Optional[np.ndarray] = None
+
+    if torch.cuda.is_available():
+        model = None
+        try:
+            import torch.nn.functional as F
+            from torchvision.models.optical_flow import Raft_Small_Weights, raft_small
+
+            device = torch.device("cuda:0")
+            model = raft_small(weights=Raft_Small_Weights.DEFAULT, progress=False).to(device).eval()
+
+            scale = min(1.0, 512.0 / float(max(h, w)))
+            flow_h = max(16, (int(round(h * scale)) // 8) * 8)
+            flow_w = max(16, (int(round(w * scale)) // 8) * 8)
+
+            gy, gx = torch.meshgrid(
+                torch.linspace(-1.0, 1.0, h, device=device),
+                torch.linspace(-1.0, 1.0, w, device=device),
+                indexing="ij",
+            )
+            base_grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)  # (1, H, W, 2)
+
+            mids_list: List[np.ndarray] = []
+            batch_size = 8
+            with torch.inference_mode():
+                for start in range(0, n - 1, batch_size):
+                    end = min(n - 1, start + batch_size)
+                    f0 = torch.from_numpy(frames_uint8[start:end]).to(device).permute(0, 3, 1, 2).float() / 255.0
+                    f1 = torch.from_numpy(frames_uint8[start + 1 : end + 1]).to(device).permute(0, 3, 1, 2).float() / 255.0
+
+                    s0 = F.interpolate(f0, size=(flow_h, flow_w), mode="bilinear", align_corners=False) * 2.0 - 1.0
+                    s1 = F.interpolate(f1, size=(flow_h, flow_w), mode="bilinear", align_corners=False) * 2.0 - 1.0
+
+                    flow_01 = model(s0, s1)[-1]
+                    flow_10 = model(s1, s0)[-1]
+
+                    flow_01 = F.interpolate(flow_01, size=(h, w), mode="bilinear", align_corners=False)
+                    flow_10 = F.interpolate(flow_10, size=(h, w), mode="bilinear", align_corners=False)
+
+                    # Normalize pixel displacement to [-1, 1] grid_sample coordinates
+                    norm_x = 2.0 / max(1.0, float(w - 1))
+                    norm_y = 2.0 / max(1.0, float(h - 1))
+                    scale_x = float(w) / float(flow_w)
+                    scale_y = float(h) / float(flow_h)
+
+                    disp_10 = torch.stack(
+                        [flow_10[:, 0] * scale_x * norm_x, flow_10[:, 1] * scale_y * norm_y],
+                        dim=-1,
+                    )
+                    disp_01 = torch.stack(
+                        [flow_01[:, 0] * scale_x * norm_x, flow_01[:, 1] * scale_y * norm_y],
+                        dim=-1,
+                    )
+
+                    grid_0 = base_grid + 0.5 * disp_10
+                    grid_1 = base_grid + 0.5 * disp_01
+
+                    w0 = F.grid_sample(f0, grid_0, mode="bilinear", padding_mode="border", align_corners=True)
+                    w1 = F.grid_sample(f1, grid_1, mode="bilinear", padding_mode="border", align_corners=True)
+                    mid = torch.clamp(0.5 * (w0 + w1), 0.0, 1.0)
+                    mid_u8 = (mid.permute(0, 2, 3, 1) * 255.0).round().byte().cpu().numpy()
+                    mids_list.append(mid_u8)
+
+            mid_frames = np.concatenate(mids_list, axis=0)
+            print(f"[Node 356] GPU RAFT 2x interpolation ({n} -> {2 * n - 1} frames) done in {time.time() - t0:.2f}s", flush=True)
+        except Exception as exc:
+            print(f"[Node 356] GPU RAFT fallback to CPU DIS Optical Flow: {exc}", flush=True)
+            mid_frames = None
+        finally:
+            if model is not None:
+                del model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    if mid_frames is None:
+        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+        mids_cpu: List[np.ndarray] = []
+        prev_gray = cv2.cvtColor(frames_uint8[0], cv2.COLOR_RGB2GRAY)
+        for i in range(n - 1):
+            next_gray = cv2.cvtColor(frames_uint8[i + 1], cv2.COLOR_RGB2GRAY)
+            flow_01 = dis.calc(prev_gray, next_gray, None)
+            flow_10 = dis.calc(next_gray, prev_gray, None)
+            map0_x = grid_x + 0.5 * flow_10[..., 0]
+            map0_y = grid_y + 0.5 * flow_10[..., 1]
+            map1_x = grid_x + 0.5 * flow_01[..., 0]
+            map1_y = grid_y + 0.5 * flow_01[..., 1]
+            w0 = cv2.remap(frames_uint8[i], map0_x, map0_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            w1 = cv2.remap(frames_uint8[i + 1], map1_x, map1_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            mid = ((w0.astype(np.float32) + w1.astype(np.float32)) * 0.5).clip(0, 255).astype(np.uint8)
+            mids_cpu.append(mid)
+            prev_gray = next_gray
+        mid_frames = np.stack(mids_cpu, axis=0)
+        print(f"[Node 356] CPU DIS 2x interpolation ({n} -> {2 * n - 1} frames) done in {time.time() - t0:.2f}s", flush=True)
+
+    out = np.empty((2 * n - 1, h, w, 3), dtype=np.uint8)
+    out[0::2] = frames_uint8
+    out[1::2] = mid_frames
+    return out
 
 
 def encode_frames_uint8_to_mp4_bytes(

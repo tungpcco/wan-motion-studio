@@ -38,6 +38,7 @@ from scail2_engine import (
     decode_mp4_bytes_to_frames_uint8,
     encode_frames_uint8_to_mp4_bytes,
     encode_scail2_video_on_cpu,
+    interpolate_frames_2x,
     is_sage_attention_active,
     prepare_scail2_inputs_on_cpu,
     run_scail2_comfy_pipeline_on_gpu,
@@ -49,11 +50,13 @@ from scail2_engine import (
 # ==============================================================================
 # 1. BACKGROUND PRE-DOWNLOAD OF SCAIL-2 14B + SAM 3.1 ON 16-vCPU (0 GPU QUOTA)
 # ==============================================================================
+PRESETS_DIR = Path(__file__).resolve().parent / "presets"
 MODAL_CONFIG_PATH = Path(tempfile.gettempdir()) / "wan_modal_credentials.json"
 LOCAL_BUDGET_LEDGER_PATH = Path(tempfile.gettempdir()) / "wan_modal_budget_ledger.json"
 
 RESOLUTION_PRESETS = {
     "9:16 Dọc Chuẩn Animaker.dev (512x896 - Node 287/288 default)": (512, 896),
+    "9:16 Dọc HD Nhanh (608x1088)": (608, 1088),
     "16:9 Ngang Chuẩn Animaker.dev (896x512)": (896, 512),
     "1:1 Vuông (640x640)": (640, 640),
     "9:16 Dọc HD (704x1248)": (704, 1248),
@@ -876,6 +879,161 @@ def run_scail2_on_runpod_serverless(
 
 
 # ==============================================================================
+# 3C. IMPORT / EXPORT WORKFLOW CONFIGURATION JSON & PRESETS
+# ==============================================================================
+def list_builtin_json_presets() -> List[str]:
+    if not PRESETS_DIR.exists():
+        return []
+    return sorted([p.name for p in PRESETS_DIR.glob("*.json") if p.is_file()])
+
+
+def export_studio_config_json(
+    animaker_mode_key: str,
+    prompt: str,
+    negative_prompt: str,
+    resolution_label: str,
+    target_fps: int,
+    enable_fps_2x: bool,
+    start_sec: float,
+    duration_sec: float,
+    steps: int,
+    sam3_video_prompt: str,
+    sam3_image_prompt: str,
+    sam3_max_objects: int,
+    turbo_mode: bool,
+    distill_lora_strength: float,
+    dpo_lora_strength: float,
+    pose_strength: float,
+    cfg: float,
+    flow_shift: float,
+    seed: int,
+    randomize_seed: bool,
+    keep_original_audio: bool,
+) -> Tuple[str, str, str]:
+    cfg_dict: Dict[str, Any] = {
+        "preset_name": "Wan Studio Custom Export",
+        "animaker_mode_key": animaker_mode_key if animaker_mode_key in ANIMAKER_MODES else "motion_transfer",
+        "prompt": prompt or "一个女人在跳舞",
+        "negative_prompt": negative_prompt or "bad video",
+        "resolution_label": resolution_label if resolution_label in RESOLUTION_PRESETS else "9:16 Dọc HD (704x1248)",
+        "target_fps": int(target_fps),
+        "enable_fps_2x": bool(enable_fps_2x),
+        "start_sec": float(start_sec),
+        "duration_sec": float(duration_sec),
+        "steps": int(steps),
+        "sam3_video_prompt": sam3_video_prompt or "person",
+        "sam3_image_prompt": sam3_image_prompt or "person",
+        "sam3_max_objects": max(1, int(sam3_max_objects)),
+        "turbo_mode": bool(turbo_mode),
+        "distill_lora_strength": float(distill_lora_strength),
+        "dpo_lora_strength": float(dpo_lora_strength),
+        "pose_strength": float(pose_strength),
+        "cfg": float(cfg),
+        "flow_shift": float(flow_shift),
+        "seed": int(seed),
+        "randomize_seed": bool(randomize_seed),
+        "keep_original_audio": bool(keep_original_audio),
+    }
+    json_str = json.dumps(cfg_dict, ensure_ascii=False, indent=2)
+    out_dir = Path(tempfile.gettempdir()) / "wan_exported_configs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    out_path = str(out_dir / f"wan_scail2_config_{ts}.json")
+    Path(out_path).write_text(json_str, encoding="utf-8")
+    return out_path, json_str, f"📤 Đã xuất cấu hình JSON thành công! ({out_path})"
+
+
+def import_studio_config_json(
+    uploaded_file: Any,
+    builtin_preset_name: str,
+) -> Tuple[Any, ...]:
+    src_label = ""
+    raw_text = ""
+    if uploaded_file is not None:
+        fpath = uploaded_file if isinstance(uploaded_file, (str, Path)) else getattr(uploaded_file, "name", None)
+        if fpath and Path(fpath).exists():
+            raw_text = Path(fpath).read_text(encoding="utf-8")
+            src_label = Path(fpath).name
+    if not raw_text and builtin_preset_name:
+        preset_path = PRESETS_DIR / builtin_preset_name
+        if preset_path.exists():
+            raw_text = preset_path.read_text(encoding="utf-8")
+            src_label = preset_path.name
+    if not raw_text:
+        raise gr.Error("Vui lòng chọn một Preset có sẵn hoặc tải lên file cấu hình .json!")
+
+    try:
+        data = json.loads(raw_text)
+    except Exception as exc:
+        raise gr.Error(f"File JSON không hợp lệ: {exc}")
+    if not isinstance(data, dict):
+        raise gr.Error("Nội dung JSON phải là một object {...} hợp lệ.")
+
+    mode_key = str(data.get("animaker_mode_key", "motion_transfer"))
+    if mode_key not in ANIMAKER_MODES:
+        mode_key = "motion_transfer"
+
+    res_label = str(data.get("resolution_label", "9:16 Dọc HD (704x1248)"))
+    if res_label not in RESOLUTION_PRESETS:
+        res_label = "9:16 Dọc HD (704x1248)"
+
+    fps_raw = int(data.get("target_fps", 16))
+    target_fps = 16 if fps_raw <= 20 else 24
+
+    enable_fps_2x = bool(data.get("enable_fps_2x", target_fps == 16))
+    start_sec = max(0.0, min(30.0, float(data.get("start_sec", 0.0))))
+    duration_sec = max(0.0, min(15.0, float(data.get("duration_sec", 5.0))))
+    steps = max(4, min(20, int(data.get("steps", 8))))
+    sam3_video_prompt = str(data.get("sam3_video_prompt", "person"))
+    sam3_image_prompt = str(data.get("sam3_image_prompt", "person"))
+    sam3_max_objects = max(1, int(data.get("sam3_max_objects", 1)))
+    turbo_mode = bool(data.get("turbo_mode", True))
+    distill_lora = max(0.0, min(1.2, float(data.get("distill_lora_strength", 0.65))))
+    dpo_lora = max(0.0, min(1.2, float(data.get("dpo_lora_strength", 1.0))))
+    pose_strength = max(0.3, min(1.5, float(data.get("pose_strength", 0.8))))
+    cfg_val = max(1.0, min(7.0, float(data.get("cfg", 1.0))))
+    flow_shift = max(1.0, min(8.0, float(data.get("flow_shift", 5.0))))
+    seed_val = int(data.get("seed", 42))
+    randomize_seed = bool(data.get("randomize_seed", False))
+    keep_audio = bool(data.get("keep_original_audio", True))
+    prompt_val = str(data.get("prompt", "一个女人在跳舞"))
+    neg_prompt_val = str(data.get("negative_prompt", "bad video"))
+
+    pretty_json = json.dumps(data, ensure_ascii=False, indent=2)
+    preset_desc = data.get("preset_name") or src_label
+    status_msg = (
+        f"📥 Đã nhập & áp dụng cấu hình: {preset_desc} ({src_label})\n"
+        f"• Độ phân giải: {res_label} | FPS: {target_fps} (2x Nội suy: {'BẬT' if enable_fps_2x else 'TẮT'}) | "
+        f"Thời lượng: {duration_sec}s | Steps: {steps} | Distill LoRA: {distill_lora}"
+    )
+    return (
+        mode_key,
+        prompt_val,
+        neg_prompt_val,
+        res_label,
+        target_fps,
+        enable_fps_2x,
+        start_sec,
+        duration_sec,
+        steps,
+        sam3_video_prompt,
+        sam3_image_prompt,
+        sam3_max_objects,
+        turbo_mode,
+        distill_lora,
+        dpo_lora,
+        pose_strength,
+        cfg_val,
+        flow_shift,
+        seed_val,
+        randomize_seed,
+        keep_audio,
+        pretty_json,
+        status_msg,
+    )
+
+
+# ==============================================================================
 # 4. MAIN SCAIL-2 + SAM 3.1 ORCHESTRATOR (100% MATCHING ANIMAKER.DEV)
 # ==============================================================================
 def generate_scail2_studio(
@@ -891,6 +1049,7 @@ def generate_scail2_studio(
     start_sec: float,
     duration_sec: float,
     target_fps: int,
+    enable_fps_2x: bool,
     turbo_mode: bool,
     steps: int,
     cfg: float,
@@ -1085,17 +1244,26 @@ def generate_scail2_studio(
 
     gpu_infer_sec = time.time() - t_gpu_start
 
-    # --- STEP 3: 16-vCPU Lanczos 720x1280 HD Upscale + Sharpen + libx264 CRF 17 (0s GPU) ---
+    # --- STEP 3: Node 356 (Optional 2x FPS Interpolation) + Lanczos HD Upscale + libx264 + Node 358 ---
     t_post_start = time.time()
+    out_fps = fps
+    interp_sec = 0.0
+    if enable_fps_2x and out_frames_uint8 is not None and out_frames_uint8.shape[0] >= 2:
+        t_interp = time.time()
+        out_frames_uint8 = interpolate_frames_2x(out_frames_uint8)
+        out_fps = fps * 2
+        interp_sec = time.time() - t_interp
+
     final_video_path = encode_scail2_video_on_cpu(
         frames_uint8=out_frames_uint8,
-        fps=fps,
+        fps=out_fps,
         driving_video_path=driving_video,
         start_sec=float(start_sec),
         duration_sec=actual_duration,
         keep_audio=bool(keep_original_audio),
         hd_upscale_sharpen=True,
         prefix="Animaker_Motion_SCAIL2_HD",
+        save_to_workspace=True,
     )
     mask_preview_path = encode_scail2_video_on_cpu(
         frames_uint8=mask_frames_uint8,
@@ -1104,6 +1272,7 @@ def generate_scail2_studio(
         keep_audio=False,
         hd_upscale_sharpen=False,
         prefix="SAM3_Colored_Mask",
+        save_to_workspace=False,
     )
     cpu_post_sec = time.time() - t_post_start
     total_sec = time.time() - t0
@@ -1117,13 +1286,16 @@ def generate_scail2_studio(
         s2_t = _LAST_LOCAL_TIMINGS.get("stage2_sec", 0.0)
         stage_detail = f" (Stage1 SAM3/Text: {s1_t:.1f}s | Stage2 Diffusion/VAE: {s2_t:.1f}s)"
 
+    fps_str = f"{fps} -> {out_fps} FPS (Node 356 Nội suy 2x: {interp_sec:.1f}s)" if enable_fps_2x else f"{fps} FPS"
+    ws_note = " | Đã sao lưu tại /workspace/outputs/" if Path("/workspace").exists() else ""
+
     status_report = (
         f"✅ Hoàn tất tạo Video bằng SCAIL-2 14B + SAM 3.1 (Chuẩn Animaker.dev)!\n"
         f"• Chế độ: {mode_str}\n"
         f"• Nguồn GPU: {backend_used}\n"
         f"• {updated_badge}\n"
-        f"• Kích thước: {target_w}x{target_h} @ {fps} FPS | Số frame: {num_frames} ({actual_duration:.1f}s)\n"
-        f"• Thời gian CPU (0s GPU): {cpu_prep_sec + cpu_post_sec:.1f}s | Thời gian GPU: {gpu_infer_sec:.1f}s{stage_detail} | Tổng: {total_sec:.1f}s\n"
+        f"• Kích thước: {target_w}x{target_h} @ {fps_str} | Số frame gốc: {num_frames} ({actual_duration:.1f}s){ws_note}\n"
+        f"• Thời gian CPU/Post: {cpu_prep_sec + cpu_post_sec:.1f}s | Thời gian GPU: {gpu_infer_sec:.1f}s{stage_detail} | Tổng: {total_sec:.1f}s\n"
         f"• Seed: {seed}"
     )
     return final_video_path, mask_preview_path, status_report, seed, updated_badge
@@ -1175,6 +1347,11 @@ CUSTOM_CSS = """
 _init_tid, _init_tsec = load_saved_modal_creds()
 _init_tunnel_url = load_saved_tunnel_url()
 _init_rp_key, _init_rp_ep = load_saved_runpod_creds()
+_builtin_presets = list_builtin_json_presets()
+_default_preset = "hd_9_16_pro_1500vnd.json" if "hd_9_16_pro_1500vnd.json" in _builtin_presets else (_builtin_presets[0] if _builtin_presets else None)
+_default_preset_json = ""
+if _default_preset and (PRESETS_DIR / _default_preset).exists():
+    _default_preset_json = (PRESETS_DIR / _default_preset).read_text(encoding="utf-8")
 
 POSTMAN_SAMPLE_JSON = """{
   "input": {
@@ -1284,13 +1461,18 @@ with gr.Blocks(
                     scale=3,
                 )
                 fps_input = gr.Slider(
-                    label="Node 355: FPS (Chuẩn 24 FPS)",
+                    label="Node 355: FPS Diffusion (16 FPS = 1 cửa sổ tiết kiệm 50% | 24 FPS)",
                     minimum=16,
-                    maximum=30,
+                    maximum=24,
                     step=8,
                     value=24,
                     scale=2,
                 )
+
+            enable_fps_2x_input = gr.Checkbox(
+                label="✨ Node 356: Nội suy mượt 2x FPS (16 FPS -> 32 FPS bằng Optical Flow, 0s Diffusion)",
+                value=False,
+            )
 
             with gr.Row():
                 start_sec_input = gr.Slider(
@@ -1458,6 +1640,41 @@ with gr.Blocks(
                     label="📋 Mẫu Body JSON chuẩn 9:16 HD (704x1248) cho Postman",
                 )
 
+            with gr.Accordion("📂 Nhập / Xuất Cấu Hình JSON (Preset 1-Click 1.200đ – 1.500đ/video HD)", open=True):
+                with gr.Row():
+                    preset_dropdown = gr.Dropdown(
+                        label="⚡ Chọn Preset Cấu Hình Sẵn (presets/*.json)",
+                        choices=_builtin_presets,
+                        value=_default_preset,
+                        scale=3,
+                    )
+                    import_json_file = gr.File(
+                        label="📁 Hoặc Upload File .json từ máy",
+                        file_types=[".json"],
+                        scale=2,
+                    )
+                with gr.Row():
+                    import_json_btn = gr.Button(
+                        "📥 Nhập & Áp Dụng Cấu Hình JSON",
+                        variant="secondary",
+                    )
+                    export_json_btn = gr.Button(
+                        "📤 Xuất Cấu Hình Hiện Tại Ra JSON",
+                        variant="secondary",
+                    )
+                with gr.Row():
+                    export_json_file = gr.File(
+                        label="💾 Tải File JSON Đã Xuất",
+                        interactive=False,
+                        scale=2,
+                    )
+                    config_json_preview = gr.Code(
+                        value=_default_preset_json,
+                        language="json",
+                        label="🧾 Xem trước Cấu Hình JSON",
+                        lines=6,
+                    )
+
             generate_btn = gr.Button(
                 "🚀 Tạo Video Motion (SCAIL-2 14B + SAM 3.1 — Chuẩn Animaker.dev)",
                 variant="primary",
@@ -1539,6 +1756,42 @@ with gr.Blocks(
         api_name="check_runpod_endpoint",
     )
 
+    _config_ui_fields = [
+        animaker_mode_input,
+        prompt_input,
+        negative_prompt_input,
+        resolution_input,
+        fps_input,
+        enable_fps_2x_input,
+        start_sec_input,
+        duration_sec_input,
+        steps_input,
+        sam3_video_prompt_input,
+        sam3_image_prompt_input,
+        sam3_max_objects_input,
+        turbo_mode_input,
+        distill_lora_input,
+        dpo_lora_input,
+        pose_strength_input,
+        cfg_input,
+        flow_shift_input,
+        seed_input,
+        randomize_seed_input,
+        keep_audio_input,
+    ]
+    import_json_btn.click(
+        fn=import_studio_config_json,
+        inputs=[import_json_file, preset_dropdown],
+        outputs=_config_ui_fields + [config_json_preview, status_box],
+        api_name="import_config_json",
+    )
+    export_json_btn.click(
+        fn=export_studio_config_json,
+        inputs=_config_ui_fields,
+        outputs=[export_json_file, config_json_preview, status_box],
+        api_name="export_config_json",
+    )
+
     generate_btn.click(
         fn=generate_scail2_studio,
         inputs=[
@@ -1554,6 +1807,7 @@ with gr.Blocks(
             start_sec_input,
             duration_sec_input,
             fps_input,
+            enable_fps_2x_input,
             turbo_mode_input,
             steps_input,
             cfg_input,
