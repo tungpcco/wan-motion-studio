@@ -38,6 +38,9 @@ def _resolve_comfy_and_cache_paths() -> Tuple[Path, Optional[Path]]:
             hf_cache = vol_path / "hf_cache"
             hf_cache.mkdir(parents=True, exist_ok=True)
             os.environ["HF_HOME"] = str(hf_cache)
+            torch_hub_dir = hf_cache / "torch_hub"
+            torch_hub_dir.mkdir(parents=True, exist_ok=True)
+            os.environ.setdefault("TORCH_HOME", str(torch_hub_dir))
             comfy_env = os.environ.get("COMFY_ROOT", "").strip()
             comfy_root = Path(comfy_env) if comfy_env else (vol_path / "ComfyUI")
             return comfy_root, hf_cache
@@ -539,6 +542,7 @@ def run_stage2_context_window_scail2_on_gpu(
     dpo_lora_strength: float,
     seed: int,
     num_frames: int = 241,
+    lazycache_threshold: float = 0.0,
 ) -> np.ndarray:
     """
     Matches Nodes 74, 241, 11, 95, 329, 335, 331, 351 of rh_dump.json:
@@ -642,7 +646,7 @@ def run_stage2_context_window_scail2_on_gpu(
                 )[0]
 
             if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-                torch.backends.cuda.matmul.allow_fp16_accumulation = not is_low_vram_gpu
+                torch.backends.cuda.matmul.allow_fp16_accumulation = False
 
             if turbo_mode and float(distill_lora_strength) > 0:
                 unet = nodes.LoraLoaderModelOnly().load_lora_model_only(
@@ -1114,9 +1118,29 @@ def run_stage2_context_window_scail2_on_gpu(
             f"cfg={actual_cfg}, pose_strength={pose_strength}, context_window={ctx_info_str})...",
             flush=True,
         )
+        sampler_model = unet
+        lc_thresh = max(0.0, float(lazycache_threshold))
+        if lc_thresh > 0.0 and actual_steps >= 6:
+            try:
+                from comfy_extras.nodes_easycache import LazyCacheNode
+
+                sampler_model = LazyCacheNode.execute(
+                    model=unet,
+                    reuse_threshold=lc_thresh,
+                    start_percent=0.25,
+                    end_percent=0.90,
+                    verbose=False,
+                )[0]
+                print(
+                    f"[Node 355] LazyCache ENABLED (threshold={lc_thresh:.2f}, start=0.25, end=0.90).",
+                    flush=True,
+                )
+            except Exception as lc_exc:
+                print(f"[Node 355] LazyCache skipped ({lc_exc}); using standard KSampler.", flush=True)
+
         # Node 331: KSampler [seed, 'randomize', 6, 1, 'euler', 'simple', 1]
         sampled_latent = nodes.KSampler().sample(
-            model=unet,
+            model=sampler_model,
             seed=int(seed),
             steps=actual_steps,
             cfg=actual_cfg,
@@ -1186,6 +1210,7 @@ def run_scail2_comfy_pipeline_on_gpu(
     distill_lora_strength: float,
     dpo_lora_strength: float,
     seed: int,
+    lazycache_threshold: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     stage1 = run_stage1_sam3_and_text_on_gpu(
         ref_image_np=ref_image_np,
@@ -1212,6 +1237,7 @@ def run_scail2_comfy_pipeline_on_gpu(
         distill_lora_strength=distill_lora_strength,
         dpo_lora_strength=dpo_lora_strength,
         seed=seed,
+        lazycache_threshold=lazycache_threshold,
     )
     return out_uint8, stage1["sam3_mask_uint8"]
 
@@ -1260,12 +1286,16 @@ def encode_scail2_video_on_cpu(
     vf_filters = []
     if hd_upscale_sharpen:
         if h > w and h < 1280:
-            vf_filters.append("scale=720:1280:flags=lanczos")
+            vf_filters.append("scale=720:1280:flags=lanczos:out_color_matrix=bt709")
         elif w > h and w < 1280:
-            vf_filters.append("scale=1280:720:flags=lanczos")
+            vf_filters.append("scale=1280:720:flags=lanczos:out_color_matrix=bt709")
         elif w == h and w < 1024:
-            vf_filters.append("scale=1024:1024:flags=lanczos")
-        vf_filters.append("unsharp=5:5:0.65:3:3:0.0")
+            vf_filters.append("scale=1024:1024:flags=lanczos:out_color_matrix=bt709")
+        else:
+            vf_filters.append("scale=out_color_matrix=bt709")
+        vf_filters.append("unsharp=3:3:0.35:3:3:0.0")
+    else:
+        vf_filters.append("scale=out_color_matrix=bt709")
 
     enc_cmd = [
         ffmpeg_bin,
@@ -1290,11 +1320,19 @@ def encode_scail2_video_on_cpu(
             "-c:v",
             "libx264",
             "-crf",
-            "18",
+            "17",
             "-preset",
             "medium",
             "-pix_fmt",
             "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
             "-movflags",
             "+faststart",
             raw_mp4,
@@ -1339,11 +1377,53 @@ def encode_scail2_video_on_cpu(
     return _maybe_persist_to_workspace(raw_mp4)
 
 
+def match_video_color_to_reference(
+    frames_uint8: np.ndarray,
+    ref_rgb_uint8: np.ndarray,
+    strength: float = 0.35,
+) -> np.ndarray:
+    """
+    Node 357: Global CIE-LAB Reference Color & Tone Match (zero temporal flicker).
+    Computes global mean/std across uniformly sampled video frames and gently shifts
+    brightness/contrast/white-balance toward the reference image while keeping natural color fidelity.
+    """
+    s = max(0.0, min(1.0, float(strength)))
+    if s <= 0.0 or frames_uint8.ndim != 4 or frames_uint8.shape[0] == 0 or ref_rgb_uint8.ndim != 3:
+        return frames_uint8
+
+    t0 = time.time()
+    n = frames_uint8.shape[0]
+    ref_lab = cv2.cvtColor(np.ascontiguousarray(ref_rgb_uint8, dtype=np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+    ref_mean = ref_lab.mean(axis=(0, 1), keepdims=True)
+    ref_std = ref_lab.std(axis=(0, 1), keepdims=True)
+
+    stride = max(1, n // 16)
+    sample_labs = [
+        cv2.cvtColor(np.ascontiguousarray(frames_uint8[i], dtype=np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+        for i in range(0, n, stride)
+    ]
+    sample_stack = np.stack(sample_labs, axis=0)
+    vid_mean = sample_stack.mean(axis=(0, 1, 2), keepdims=False).reshape(1, 1, 3)
+    vid_std = sample_stack.std(axis=(0, 1, 2), keepdims=False).reshape(1, 1, 3)
+    ratio = np.clip(ref_std / np.maximum(vid_std, 1.0), 0.78, 1.30)
+
+    out = np.empty_like(frames_uint8, dtype=np.uint8)
+    for i in range(n):
+        lab = cv2.cvtColor(np.ascontiguousarray(frames_uint8[i], dtype=np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+        matched = (lab - vid_mean) * ratio + ref_mean
+        out_lab = np.clip((1.0 - s) * lab + s * matched, 0.0, 255.0).astype(np.uint8)
+        out[i] = cv2.cvtColor(out_lab, cv2.COLOR_LAB2RGB)
+
+    print(f"[Node 357] Global LAB reference color match (strength={s:.2f}) done in {time.time() - t0:.2f}s", flush=True)
+    return out
+
+
 def interpolate_frames_2x(frames_uint8: np.ndarray) -> np.ndarray:
     """
-    Node 356: 2x Frame Interpolation (e.g., 16 FPS 81 frames -> 32 FPS 161 frames),
+    Node 356: Occlusion-Aware 2x Frame Interpolation (e.g., 16 FPS 81 frames -> 32 FPS 161 frames),
     preserving exact video duration (2*N - 1 frames).
-    Uses GPU RAFT-Small optical flow when CUDA is available, falling back to CPU OpenCV DIS.
+    Uses GPU RAFT-Large (768px) bidirectional warping with forward-backward cycle-consistency
+    occlusion masks when CUDA is available, falling back to RAFT-Small or CPU OpenCV DIS.
     """
     if frames_uint8.ndim != 4 or frames_uint8.shape[0] < 2:
         return frames_uint8
@@ -1359,9 +1439,16 @@ def interpolate_frames_2x(frames_uint8: np.ndarray) -> np.ndarray:
             from torchvision.models.optical_flow import Raft_Small_Weights, raft_small
 
             device = torch.device("cuda:0")
-            model = raft_small(weights=Raft_Small_Weights.DEFAULT, progress=False).to(device).eval()
+            model_name = "RAFT-Small"
+            try:
+                from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
 
-            scale = min(1.0, 512.0 / float(max(h, w)))
+                model = raft_large(weights=Raft_Large_Weights.DEFAULT, progress=False).to(device).eval()
+                model_name = "RAFT-Large"
+            except Exception:
+                model = raft_small(weights=Raft_Small_Weights.DEFAULT, progress=False).to(device).eval()
+
+            scale = min(1.0, 768.0 / float(max(h, w)))
             flow_h = max(16, (int(round(h * scale)) // 8) * 8)
             flow_w = max(16, (int(round(w * scale)) // 8) * 8)
 
@@ -1372,8 +1459,13 @@ def interpolate_frames_2x(frames_uint8: np.ndarray) -> np.ndarray:
             )
             base_grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)  # (1, H, W, 2)
 
+            norm_x = 2.0 / max(1.0, float(w - 1))
+            norm_y = 2.0 / max(1.0, float(h - 1))
+            scale_x = float(w) / float(flow_w)
+            scale_y = float(h) / float(flow_h)
+
             mids_list: List[np.ndarray] = []
-            batch_size = 8
+            batch_size = 4
             with torch.inference_mode():
                 for start in range(0, n - 1, batch_size):
                     end = min(n - 1, start + batch_size)
@@ -1386,35 +1478,45 @@ def interpolate_frames_2x(frames_uint8: np.ndarray) -> np.ndarray:
                     flow_01 = model(s0, s1)[-1]
                     flow_10 = model(s1, s0)[-1]
 
-                    flow_01 = F.interpolate(flow_01, size=(h, w), mode="bilinear", align_corners=False)
-                    flow_10 = F.interpolate(flow_10, size=(h, w), mode="bilinear", align_corners=False)
+                    flow_01_up = F.interpolate(flow_01, size=(h, w), mode="bilinear", align_corners=False)
+                    flow_10_up = F.interpolate(flow_10, size=(h, w), mode="bilinear", align_corners=False)
 
-                    # Normalize pixel displacement to [-1, 1] grid_sample coordinates
-                    norm_x = 2.0 / max(1.0, float(w - 1))
-                    norm_y = 2.0 / max(1.0, float(h - 1))
-                    scale_x = float(w) / float(flow_w)
-                    scale_y = float(h) / float(flow_h)
+                    f01_px = torch.stack([flow_01_up[:, 0] * scale_x, flow_01_up[:, 1] * scale_y], dim=1)
+                    f10_px = torch.stack([flow_10_up[:, 0] * scale_x, flow_10_up[:, 1] * scale_y], dim=1)
 
-                    disp_10 = torch.stack(
-                        [flow_10[:, 0] * scale_x * norm_x, flow_10[:, 1] * scale_y * norm_y],
-                        dim=-1,
+                    disp_01 = torch.stack([f01_px[:, 0] * norm_x, f01_px[:, 1] * norm_y], dim=-1)
+                    disp_10 = torch.stack([f10_px[:, 0] * norm_x, f10_px[:, 1] * norm_y], dim=-1)
+
+                    f10_at_f0 = F.grid_sample(
+                        f10_px, base_grid + disp_01, mode="bilinear", padding_mode="border", align_corners=True
                     )
-                    disp_01 = torch.stack(
-                        [flow_01[:, 0] * scale_x * norm_x, flow_01[:, 1] * scale_y * norm_y],
-                        dim=-1,
+                    err_0 = torch.linalg.vector_norm(f01_px + f10_at_f0, dim=1, keepdim=True)
+                    f01_at_f1 = F.grid_sample(
+                        f01_px, base_grid + disp_10, mode="bilinear", padding_mode="border", align_corners=True
                     )
+                    err_1 = torch.linalg.vector_norm(f10_px + f01_at_f1, dim=1, keepdim=True)
 
                     grid_0 = base_grid + 0.5 * disp_10
                     grid_1 = base_grid + 0.5 * disp_01
 
                     w0 = F.grid_sample(f0, grid_0, mode="bilinear", padding_mode="border", align_corners=True)
                     w1 = F.grid_sample(f1, grid_1, mode="bilinear", padding_mode="border", align_corners=True)
-                    mid = torch.clamp(0.5 * (w0 + w1), 0.0, 1.0)
+                    occ_0 = F.grid_sample(err_0, grid_0, mode="bilinear", padding_mode="border", align_corners=True)
+                    occ_1 = F.grid_sample(err_1, grid_1, mode="bilinear", padding_mode="border", align_corners=True)
+
+                    conf_0 = torch.exp(-torch.clamp(occ_0, 0.0, 30.0) / 3.0)
+                    conf_1 = torch.exp(-torch.clamp(occ_1, 0.0, 30.0) / 3.0)
+                    w_alpha = conf_0 / (conf_0 + conf_1 + 1e-6)
+
+                    mid = torch.clamp(w_alpha * w0 + (1.0 - w_alpha) * w1, 0.0, 1.0)
                     mid_u8 = (mid.permute(0, 2, 3, 1) * 255.0).round().byte().cpu().numpy()
                     mids_list.append(mid_u8)
 
             mid_frames = np.concatenate(mids_list, axis=0)
-            print(f"[Node 356] GPU RAFT 2x interpolation ({n} -> {2 * n - 1} frames) done in {time.time() - t0:.2f}s", flush=True)
+            print(
+                f"[Node 356] GPU {model_name} occlusion-aware 2x interpolation ({n} -> {2 * n - 1} frames) done in {time.time() - t0:.2f}s",
+                flush=True,
+            )
         except Exception as exc:
             print(f"[Node 356] GPU RAFT fallback to CPU DIS Optical Flow: {exc}", flush=True)
             mid_frames = None
@@ -1485,6 +1587,8 @@ def encode_frames_uint8_to_mp4_bytes(
                 str(int(fps)),
                 "-i",
                 "-",
+                "-vf",
+                "scale=out_color_matrix=bt709",
                 "-c:v",
                 "libx264",
                 "-crf",
@@ -1493,6 +1597,14 @@ def encode_frames_uint8_to_mp4_bytes(
                 "fast",
                 "-pix_fmt",
                 "yuv420p",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
                 "-movflags",
                 "+faststart",
                 tmp_mp4,

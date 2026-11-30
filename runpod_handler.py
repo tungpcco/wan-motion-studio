@@ -19,6 +19,8 @@ from scail2_engine import (
     decode_mp4_bytes_to_frames_uint8,
     encode_frames_uint8_to_mp4_bytes,
     encode_scail2_video_on_cpu,
+    interpolate_frames_2x,
+    match_video_color_to_reference,
     prepare_scail2_inputs_on_cpu,
     run_scail2_comfy_pipeline_on_gpu,
     setup_scail2_on_cpu,
@@ -116,8 +118,11 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     cfg = float(inp.get("cfg", 1.0))
     pose_strength = float(inp.get("pose_strength", 0.80))
     flow_shift = float(inp.get("flow_shift", 5.0))
-    distill_lora_strength = float(inp.get("distill_lora_strength", 0.65))
+    distill_lora_strength = float(inp.get("distill_lora_strength", 0.85))
     dpo_lora_strength = float(inp.get("dpo_lora_strength", 1.0))
+    lazycache_threshold = float(inp.get("lazycache_threshold", 0.15))
+    color_match_strength = float(inp.get("color_match_strength", 0.35))
+    enable_fps_2x = bool(inp.get("enable_fps_2x", False))
     seed = int(inp.get("seed", 42))
     if seed < 0:
         seed = int(np.random.randint(1, 2_147_483_647))
@@ -195,7 +200,23 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             distill_lora_strength=distill_lora_strength,
             dpo_lora_strength=dpo_lora_strength,
             seed=seed,
+            lazycache_threshold=lazycache_threshold,
         )
+
+        if color_match_strength > 0.0 and out_uint8 is not None:
+            ref_color_u8 = (
+                np.clip(pose_np[0] if replace_mode else ref_np[0], 0.0, 1.0) * 255.0
+            ).round().astype(np.uint8)
+            out_uint8 = match_video_color_to_reference(
+                out_uint8,
+                ref_color_u8,
+                strength=color_match_strength,
+            )
+
+        out_fps = target_fps
+        if enable_fps_2x and out_uint8 is not None and out_uint8.shape[0] >= 2:
+            out_uint8 = interpolate_frames_2x(out_uint8)
+            out_fps = target_fps * 2
 
         # If called directly via Postman/REST with raw driving video, optionally upscale + mux original audio
         keep_audio = bool(inp.get("keep_audio", True))
@@ -203,7 +224,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         if is_raw_driving_mode and (keep_audio or hd_upscale):
             final_mp4_path = encode_scail2_video_on_cpu(
                 frames_uint8=out_uint8,
-                fps=target_fps,
+                fps=out_fps,
                 driving_video_path=temp_driving_path,
                 start_sec=start_sec,
                 duration_sec=actual_duration,
@@ -214,7 +235,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             temp_out_files.append(final_mp4_path)
             out_mp4_bytes = Path(final_mp4_path).read_bytes()
         else:
-            out_mp4_bytes = encode_frames_uint8_to_mp4_bytes(out_uint8, fps=target_fps, crf=16)
+            out_mp4_bytes = encode_frames_uint8_to_mp4_bytes(out_uint8, fps=out_fps, crf=16)
 
         mask_mp4_bytes = encode_frames_uint8_to_mp4_bytes(mask_uint8, fps=target_fps, crf=18)
 
@@ -227,7 +248,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             "width": int(out_uint8.shape[2]),
             "height": int(out_uint8.shape[1]),
             "num_frames": int(out_uint8.shape[0]),
-            "fps": target_fps,
+            "fps": out_fps,
             "seed": seed,
             "elapsed_sec": round(time.time() - t0, 2),
         }

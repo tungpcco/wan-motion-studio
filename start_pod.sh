@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -e
 
-mkdir -p /workspace/hf_cache /workspace/.cache/pip /workspace/pydeps /workspace/outputs
+mkdir -p /workspace/hf_cache /workspace/hf_cache/torch_hub /workspace/.cache/pip /workspace/pydeps /workspace/outputs
 exec >> /workspace/pod_boot.log 2>&1
 echo "=== [POD-INIT] Boot started at $(date -u) ==="
 
 export DEBIAN_FRONTEND=noninteractive
 export HF_HOME="/workspace/hf_cache"
+export TORCH_HOME="/workspace/hf_cache/torch_hub"
 export COMFY_ROOT="/workspace/ComfyUI"
 export PIP_CACHE_DIR="/workspace/.cache/pip"
 export PIP_BREAK_SYSTEM_PACKAGES=1

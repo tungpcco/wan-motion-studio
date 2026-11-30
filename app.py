@@ -40,6 +40,7 @@ from scail2_engine import (
     encode_scail2_video_on_cpu,
     interpolate_frames_2x,
     is_sage_attention_active,
+    match_video_color_to_reference,
     prepare_scail2_inputs_on_cpu,
     run_scail2_comfy_pipeline_on_gpu,
     run_stage1_sam3_and_text_on_gpu,
@@ -355,6 +356,7 @@ def run_scail2_stage2_zerogpu(
     distill_lora_strength: float,
     dpo_lora_strength: float,
     seed: int,
+    lazycache_threshold: float = 0.15,
 ) -> np.ndarray:
     return run_stage2_context_window_scail2_on_gpu(
         ref_image_np=ref_image_np,
@@ -372,6 +374,7 @@ def run_scail2_stage2_zerogpu(
         distill_lora_strength=distill_lora_strength,
         dpo_lora_strength=dpo_lora_strength,
         seed=seed,
+        lazycache_threshold=lazycache_threshold,
     )
 
 
@@ -395,6 +398,7 @@ def run_scail2_on_h200_zerogpu(
     distill_lora_strength: float,
     dpo_lora_strength: float,
     seed: int,
+    lazycache_threshold: float = 0.15,
 ) -> Tuple[np.ndarray, np.ndarray]:
     t_s1 = time.time()
     stage1 = run_scail2_stage1_zerogpu(
@@ -425,6 +429,7 @@ def run_scail2_on_h200_zerogpu(
         distill_lora_strength=distill_lora_strength,
         dpo_lora_strength=dpo_lora_strength,
         seed=seed,
+        lazycache_threshold=lazycache_threshold,
     )
     _LAST_LOCAL_TIMINGS["stage2_sec"] = time.time() - t_s2
     return out_uint8, stage1["sam3_mask_uint8"]
@@ -784,6 +789,7 @@ def run_scail2_on_runpod_serverless(
     distill_lora_strength: float,
     dpo_lora_strength: float,
     seed: int,
+    lazycache_threshold: float = 0.15,
 ) -> Tuple[np.ndarray, np.ndarray, str]:
     k, ep = resolve_runpod_creds(api_key, endpoint_id)
 
@@ -817,6 +823,8 @@ def run_scail2_on_runpod_serverless(
                 "flow_shift": float(flow_shift),
                 "distill_lora_strength": float(distill_lora_strength),
                 "dpo_lora_strength": float(dpo_lora_strength),
+                "lazycache_threshold": float(lazycache_threshold),
+                "color_match_strength": 0.0,
                 "seed": int(seed),
             }
         }
@@ -897,6 +905,8 @@ def export_studio_config_json(
     start_sec: float,
     duration_sec: float,
     steps: int,
+    lazycache_threshold: float,
+    color_match_strength: float,
     sam3_video_prompt: str,
     sam3_image_prompt: str,
     sam3_max_objects: int,
@@ -921,6 +931,8 @@ def export_studio_config_json(
         "start_sec": float(start_sec),
         "duration_sec": float(duration_sec),
         "steps": int(steps),
+        "lazycache_threshold": float(lazycache_threshold),
+        "color_match_strength": float(color_match_strength),
         "sam3_video_prompt": sam3_video_prompt or "person",
         "sam3_image_prompt": sam3_image_prompt or "person",
         "sam3_max_objects": max(1, int(sam3_max_objects)),
@@ -983,12 +995,14 @@ def import_studio_config_json(
     enable_fps_2x = bool(data.get("enable_fps_2x", target_fps == 16))
     start_sec = max(0.0, min(30.0, float(data.get("start_sec", 0.0))))
     duration_sec = max(0.0, min(15.0, float(data.get("duration_sec", 5.0))))
-    steps = max(4, min(20, int(data.get("steps", 8))))
+    steps = max(4, min(20, int(data.get("steps", 6))))
+    lazycache_threshold = max(0.0, min(0.35, float(data.get("lazycache_threshold", 0.15))))
+    color_match_strength = max(0.0, min(0.80, float(data.get("color_match_strength", 0.35))))
     sam3_video_prompt = str(data.get("sam3_video_prompt", "person"))
     sam3_image_prompt = str(data.get("sam3_image_prompt", "person"))
     sam3_max_objects = max(1, int(data.get("sam3_max_objects", 1)))
     turbo_mode = bool(data.get("turbo_mode", True))
-    distill_lora = max(0.0, min(1.2, float(data.get("distill_lora_strength", 0.65))))
+    distill_lora = max(0.0, min(1.2, float(data.get("distill_lora_strength", 0.85))))
     dpo_lora = max(0.0, min(1.2, float(data.get("dpo_lora_strength", 1.0))))
     pose_strength = max(0.3, min(1.5, float(data.get("pose_strength", 0.8))))
     cfg_val = max(1.0, min(7.0, float(data.get("cfg", 1.0))))
@@ -1004,7 +1018,7 @@ def import_studio_config_json(
     status_msg = (
         f"📥 Đã nhập & áp dụng cấu hình: {preset_desc} ({src_label})\n"
         f"• Độ phân giải: {res_label} | FPS: {target_fps} (2x Nội suy: {'BẬT' if enable_fps_2x else 'TẮT'}) | "
-        f"Thời lượng: {duration_sec}s | Steps: {steps} | Distill LoRA: {distill_lora}"
+        f"Thời lượng: {duration_sec}s | Steps: {steps} | LazyCache: {lazycache_threshold:.2f} | Color Match: {color_match_strength:.2f} | Distill LoRA: {distill_lora}"
     )
     return (
         mode_key,
@@ -1016,6 +1030,8 @@ def import_studio_config_json(
         start_sec,
         duration_sec,
         steps,
+        lazycache_threshold,
+        color_match_strength,
         sam3_video_prompt,
         sam3_image_prompt,
         sam3_max_objects,
@@ -1057,6 +1073,8 @@ def generate_scail2_studio(
     flow_shift: float,
     distill_lora_strength: float,
     dpo_lora_strength: float,
+    lazycache_threshold: float,
+    color_match_strength: float,
     seed: int,
     randomize_seed: bool,
     keep_original_audio: bool,
@@ -1139,6 +1157,7 @@ def generate_scail2_studio(
                 distill_lora_strength=float(distill_lora_strength),
                 dpo_lora_strength=float(dpo_lora_strength),
                 seed=seed,
+                lazycache_threshold=float(lazycache_threshold),
             )
         elif compute_backend == BACKEND_TUNNEL:
             out_frames_uint8, mask_frames_uint8, backend_used = run_scail2_on_kaggle_tunnel(
@@ -1210,6 +1229,7 @@ def generate_scail2_studio(
                     distill_lora_strength=float(distill_lora_strength),
                     dpo_lora_strength=float(dpo_lora_strength),
                     seed=seed,
+                    lazycache_threshold=float(lazycache_threshold),
                 )
         else:
             out_frames_uint8, mask_frames_uint8 = run_scail2_on_h200_zerogpu(
@@ -1232,6 +1252,7 @@ def generate_scail2_studio(
                 distill_lora_strength=float(distill_lora_strength),
                 dpo_lora_strength=float(dpo_lora_strength),
                 seed=seed,
+                lazycache_threshold=float(lazycache_threshold),
             )
             sage_flag = "ON" if is_sage_attention_active() else "OFF"
             backend_used = f"{LOCAL_GPU_DISPLAY_NAME} | SageAttention: {sage_flag}"
@@ -1244,8 +1265,22 @@ def generate_scail2_studio(
 
     gpu_infer_sec = time.time() - t_gpu_start
 
-    # --- STEP 3: Node 356 (Optional 2x FPS Interpolation) + Lanczos HD Upscale + libx264 + Node 358 ---
+    # --- STEP 3: Node 357 (Global LAB Reference Color Match) + Node 356 (Optional 2x FPS Interpolation) + BT.709 libx264 + Node 358 ---
     t_post_start = time.time()
+    color_match_sec = 0.0
+    cm_val = float(color_match_strength)
+    if cm_val > 0.0 and out_frames_uint8 is not None:
+        t_cm = time.time()
+        ref_color_u8 = (
+            np.clip(pose_video_np[0] if replace_mode else ref_image_np[0], 0.0, 1.0) * 255.0
+        ).round().astype(np.uint8)
+        out_frames_uint8 = match_video_color_to_reference(
+            out_frames_uint8,
+            ref_color_u8,
+            strength=cm_val,
+        )
+        color_match_sec = time.time() - t_cm
+
     out_fps = fps
     interp_sec = 0.0
     if enable_fps_2x and out_frames_uint8 is not None and out_frames_uint8.shape[0] >= 2:
@@ -1286,13 +1321,15 @@ def generate_scail2_studio(
         s2_t = _LAST_LOCAL_TIMINGS.get("stage2_sec", 0.0)
         stage_detail = f" (Stage1 SAM3/Text: {s1_t:.1f}s | Stage2 Diffusion/VAE: {s2_t:.1f}s)"
 
-    fps_str = f"{fps} -> {out_fps} FPS (Node 356 Nội suy 2x: {interp_sec:.1f}s)" if enable_fps_2x else f"{fps} FPS"
+    fps_str = f"{fps} -> {out_fps} FPS (Node 356 Occlusion RAFT 2x: {interp_sec:.1f}s)" if enable_fps_2x else f"{fps} FPS"
+    lc_str = f"LazyCache={float(lazycache_threshold):.2f}" if float(lazycache_threshold) > 0.0 else "LazyCache=OFF"
+    cm_str = f"LAB Match={cm_val:.2f} ({color_match_sec:.1f}s)" if cm_val > 0.0 else "LAB Match=OFF"
     ws_note = " | Đã sao lưu tại /workspace/outputs/" if Path("/workspace").exists() else ""
 
     status_report = (
         f"✅ Hoàn tất tạo Video bằng SCAIL-2 14B + SAM 3.1 (Chuẩn Animaker.dev)!\n"
         f"• Chế độ: {mode_str}\n"
-        f"• Nguồn GPU: {backend_used}\n"
+        f"• Nguồn GPU: {backend_used} | {lc_str} | {cm_str} | BT.709\n"
         f"• {updated_badge}\n"
         f"• Kích thước: {target_w}x{target_h} @ {fps_str} | Số frame gốc: {num_frames} ({actual_duration:.1f}s){ws_note}\n"
         f"• Thời gian CPU/Post: {cpu_prep_sec + cpu_post_sec:.1f}s | Thời gian GPU: {gpu_infer_sec:.1f}s{stage_detail} | Tổng: {total_sec:.1f}s\n"
@@ -1348,7 +1385,11 @@ _init_tid, _init_tsec = load_saved_modal_creds()
 _init_tunnel_url = load_saved_tunnel_url()
 _init_rp_key, _init_rp_ep = load_saved_runpod_creds()
 _builtin_presets = list_builtin_json_presets()
-_default_preset = "hd_9_16_pro_1500vnd.json" if "hd_9_16_pro_1500vnd.json" in _builtin_presets else (_builtin_presets[0] if _builtin_presets else None)
+_default_preset = (
+    "hd_9_16_cinema_24fps.json"
+    if "hd_9_16_cinema_24fps.json" in _builtin_presets
+    else ("hd_9_16_pro_1500vnd.json" if "hd_9_16_pro_1500vnd.json" in _builtin_presets else (_builtin_presets[0] if _builtin_presets else None))
+)
 _default_preset_json = ""
 if _default_preset and (PRESETS_DIR / _default_preset).exists():
     _default_preset_json = (PRESETS_DIR / _default_preset).read_text(encoding="utf-8")
@@ -1362,15 +1403,18 @@ POSTMAN_SAMPLE_JSON = """{
     "width": 704,
     "height": 1248,
     "target_fps": 24,
+    "enable_fps_2x": false,
     "start_sec": 0.0,
-    "duration_sec": 10.0,
+    "duration_sec": 5.0,
     "replace_mode": false,
-    "steps": 8,
+    "steps": 6,
     "cfg": 1.0,
     "pose_strength": 0.8,
     "flow_shift": 5.0,
-    "distill_lora_strength": 0.65,
+    "distill_lora_strength": 0.85,
     "dpo_lora_strength": 1.0,
+    "lazycache_threshold": 0.15,
+    "color_match_strength": 0.35,
     "keep_audio": true,
     "hd_upscale_sharpen": true,
     "seed": 42
@@ -1455,13 +1499,13 @@ with gr.Blocks(
 
             with gr.Row():
                 resolution_input = gr.Dropdown(
-                    label="Node 287 & 288: Kích thước (Width x Height - chuẩn 512x896)",
+                    label="Node 287 & 288: Kích thước (Khuyên dùng 704x1248 HD / 608x1088, tránh 480p bệt)",
                     choices=list(RESOLUTION_PRESETS.keys()),
-                    value="9:16 Dọc Chuẩn Animaker.dev (512x896 - Node 287/288 default)",
+                    value="9:16 Dọc HD (704x1248)",
                     scale=3,
                 )
                 fps_input = gr.Slider(
-                    label="Node 355: FPS Diffusion (16 FPS = 1 cửa sổ tiết kiệm 50% | 24 FPS)",
+                    label="FPS Diffusion (24 FPS mượt gốc | 16 FPS = 1 cửa sổ nhanh + rẻ)",
                     minimum=16,
                     maximum=24,
                     step=8,
@@ -1470,7 +1514,7 @@ with gr.Blocks(
                 )
 
             enable_fps_2x_input = gr.Checkbox(
-                label="✨ Node 356: Nội suy mượt 2x FPS (16 FPS -> 32 FPS bằng Optical Flow, 0s Diffusion)",
+                label="✨ Node 356: Nội suy mượt 2x FPS (Occlusion-Aware GPU RAFT-Large, chống bóng mờ)",
                 value=False,
             )
 
@@ -1483,18 +1527,34 @@ with gr.Blocks(
                     value=0.0,
                 )
                 duration_sec_input = gr.Slider(
-                    label="Node 285: Độ dài (10.0s = 241 frames chuẩn 4k+1)",
+                    label="Node 285: Độ dài (5.0s chuẩn nhanh | 10.0s = 241 frames)",
                     minimum=0.0,
                     maximum=15.0,
                     step=0.5,
-                    value=10.0,
+                    value=5.0,
                 )
                 steps_input = gr.Slider(
-                    label="⚡ Node 331: Số bước Sampling (8 steps sắc nét, chống bệt da 480p)",
+                    label="⚡ Node 331: Số bước Sampling (6 steps với LightX2V 0.85)",
                     minimum=4,
                     maximum=20,
                     step=1,
-                    value=8,
+                    value=6,
+                )
+
+            with gr.Row():
+                lazycache_threshold_input = gr.Slider(
+                    label="🚀 Node 355: LazyCache Step-Skip (0.15 = tăng tốc ~1.4-1.6x | 0 = TẮT)",
+                    minimum=0.0,
+                    maximum=0.35,
+                    step=0.05,
+                    value=0.15,
+                )
+                color_match_strength_input = gr.Slider(
+                    label="🎨 Node 357: Cân bằng màu LAB theo Ảnh gốc (0.35 = sáng & tươi, chống bệt)",
+                    minimum=0.0,
+                    maximum=0.80,
+                    step=0.05,
+                    value=0.35,
                 )
 
             with gr.Accordion("✂️ Cấu hình SAM 3.1 Matting (Nodes 275, 87, 320) & LoRA SCAIL-2 (Chuẩn rh_dump.json)", open=False):
@@ -1518,11 +1578,11 @@ with gr.Blocks(
                         value=True,
                     )
                     distill_lora_input = gr.Slider(
-                        label="Node 11: LightX2V Distill LoRA Strength (0.65 sắc nét, chống bệt da 480p)",
+                        label="Node 11: LightX2V Distill LoRA Strength (0.85 nét & tươi cho 6 steps)",
                         minimum=0.0,
                         maximum=1.2,
                         step=0.05,
-                        value=0.65,
+                        value=0.85,
                     )
                     dpo_lora_input = gr.Slider(
                         label="Node 241: SCAIL-2 DPO LoRA Strength (Chuẩn 1.0)",
@@ -1766,6 +1826,8 @@ with gr.Blocks(
         start_sec_input,
         duration_sec_input,
         steps_input,
+        lazycache_threshold_input,
+        color_match_strength_input,
         sam3_video_prompt_input,
         sam3_image_prompt_input,
         sam3_max_objects_input,
@@ -1815,6 +1877,8 @@ with gr.Blocks(
             flow_shift_input,
             distill_lora_input,
             dpo_lora_input,
+            lazycache_threshold_input,
+            color_match_strength_input,
             seed_input,
             randomize_seed_input,
             keep_audio_input,
