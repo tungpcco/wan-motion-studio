@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-mkdir -p /workspace/hf_cache /workspace/.cache/pip
+mkdir -p /workspace/hf_cache /workspace/.cache/pip /workspace/pydeps /workspace/outputs
 exec >> /workspace/pod_boot.log 2>&1
 echo "=== [POD-INIT] Boot started at $(date -u) ==="
 
@@ -14,26 +14,62 @@ export PIP_ROOT_USER_ACTION=ignore
 export HF_HUB_ENABLE_HF_TRANSFER=1
 export SCAIL2_PREFETCH_ON_STARTUP=1
 export PYTHONUNBUFFERED=1
+export PYTHONUSERBASE="/workspace/pydeps"
+export PATH="/workspace/pydeps/bin:${PATH}"
+
+USE_USER_SITE="$(python3 -c 'import site; print(1 if site.ENABLE_USER_SITE else 0)')"
+USER_SITE=""
+if [ "$USE_USER_SITE" = "1" ]; then
+    USER_SITE="$(python3 -c 'import site; print(site.getusersitepackages())')"
+    mkdir -p "$USER_SITE"
+    export PYTHONPATH="${USER_SITE}:${PYTHONPATH:-}"
+fi
 
 # 1. Ensure system dependencies (ffmpeg, git, OpenCV runtime libs)
 NEED_APT=0
 command -v ffmpeg >/dev/null 2>&1 || NEED_APT=1
 command -v git >/dev/null 2>&1 || NEED_APT=1
+command -v curl >/dev/null 2>&1 || NEED_APT=1
 if [ "$NEED_APT" -eq 1 ]; then
-    echo "[POD-INIT] Installing ffmpeg, git, and OpenCV libs..."
+    echo "[POD-INIT] Installing ffmpeg, git, curl, and OpenCV libs..."
     apt-get update && apt-get install -y --no-install-recommends ffmpeg git libgl1 libglib2.0-0 ca-certificates curl
     rm -rf /var/lib/apt/lists/*
 fi
 
 cd /workspace/wan-motion-studio
 
-# 2. Skip pip install when running inside pre-baked :pod-cu130 Docker image
-if python3 -c "import diffusers, transformers, gradio, comfy_kitchen, sageattention" >/dev/null 2>&1; then
-    echo "[POD-INIT] Pre-baked dependencies + SageAttention detected. Skipping pip install (0s)!"
+# 2. Persistent /workspace/pydeps fast-boot cache (keeps container's torch + CUDA 13.0 untouched)
+grep -vE '^(runpod|#|[[:space:]]*$)' /workspace/wan-motion-studio/requirements.txt > /tmp/pod_requirements.txt
+REQ_HASH="$(sha256sum /tmp/pod_requirements.txt | awk '{print $1}')"
+PY_VER="$(python3 -c 'import sys; print(f"{sys.version_info.major}{sys.version_info.minor}")')"
+HASH_FILE="/workspace/pydeps/.req_hash_py${PY_VER}"
+
+if [ -f "$HASH_FILE" ] && [ "$(cat "$HASH_FILE" 2>/dev/null || true)" = "$REQ_HASH" ] && python3 -c "import torch, diffusers, transformers, gradio, comfy_kitchen, sageattention" >/dev/null 2>&1; then
+    echo "[POD-INIT] Persistent /workspace/pydeps cache HIT ($USER_SITE). Skipping pip install (0s)!"
+elif python3 -c "import torch, diffusers, transformers, gradio, comfy_kitchen, sageattention" >/dev/null 2>&1 && { [ -z "$USER_SITE" ] || [ ! -d "$USER_SITE/gradio" ]; }; then
+    echo "[POD-INIT] Pre-baked container dependencies + SageAttention detected. Skipping pip install (0s)!"
 else
-    grep -vE '^runpod' /workspace/wan-motion-studio/requirements.txt > /tmp/pod_requirements.txt
-    echo "[POD-INIT] Installing Python dependencies + SageAttention (--prefer-binary)..."
-    pip install --prefer-binary -r /tmp/pod_requirements.txt "gradio>=5.29.0,<6.0.0" "sageattention>=1.0.6"
+    python3 - <<'PYEOF' > /tmp/sys_constraints.txt
+import importlib.metadata as m
+for pkg in ("torch", "torchvision", "torchaudio", "triton", "cryptography"):
+    try:
+        print(f"{pkg}=={m.version(pkg)}")
+    except m.PackageNotFoundError:
+        pass
+PYEOF
+    echo "[POD-INIT] Installing Python dependencies + SageAttention into /workspace/pydeps (pinning container torch/CUDA)..."
+    if [ "$USE_USER_SITE" = "1" ]; then
+        pip install --user --no-warn-script-location --prefer-binary --upgrade-strategy only-if-needed -c /tmp/sys_constraints.txt -r /tmp/pod_requirements.txt "gradio>=5.29.0,<6.0.0" "sageattention>=1.0.6"
+        rm -rf "$USER_SITE/torch" "$USER_SITE"/torch-*.dist-info \
+               "$USER_SITE/torchvision" "$USER_SITE"/torchvision-*.dist-info \
+               "$USER_SITE/torchaudio" "$USER_SITE"/torchaudio-*.dist-info \
+               "$USER_SITE/triton" "$USER_SITE"/triton-*.dist-info \
+               "$USER_SITE/nvidia" "$USER_SITE"/nvidia_*.dist-info
+    else
+        pip install --prefer-binary --upgrade-strategy only-if-needed -c /tmp/sys_constraints.txt -r /tmp/pod_requirements.txt "gradio>=5.29.0,<6.0.0" "sageattention>=1.0.6"
+    fi
+    python3 -c "import torch, diffusers, transformers, gradio, comfy_kitchen, sageattention; print('[POD-INIT] Verified pydeps | torch:', torch.__version__, '| CUDA:', torch.version.cuda)"
+    echo "$REQ_HASH" > "$HASH_FILE"
 fi
 
 # 3. Start Cloudflare Quick Tunnel in background for fast direct upload (*.trycloudflare.com)
