@@ -1120,7 +1120,7 @@ def run_stage2_context_window_scail2_on_gpu(
         )
         sampler_model = unet
         lc_thresh = max(0.0, float(lazycache_threshold))
-        if lc_thresh > 0.0 and actual_steps >= 6:
+        if lc_thresh > 0.0 and actual_steps >= 15:
             try:
                 from comfy_extras.nodes_easycache import LazyCacheNode
 
@@ -1137,6 +1137,11 @@ def run_stage2_context_window_scail2_on_gpu(
                 )
             except Exception as lc_exc:
                 print(f"[Node 355] LazyCache skipped ({lc_exc}); using standard KSampler.", flush=True)
+        elif lc_thresh > 0.0:
+            print(
+                f"[Node 355] LazyCache bypassed for low-step distilled run (steps={actual_steps} < 15) to prevent color/latent corruption.",
+                flush=True,
+            )
 
         # Node 331: KSampler [seed, 'randomize', 6, 1, 'euler', 'simple', 1]
         sampled_latent = nodes.KSampler().sample(

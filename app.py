@@ -356,7 +356,7 @@ def run_scail2_stage2_zerogpu(
     distill_lora_strength: float,
     dpo_lora_strength: float,
     seed: int,
-    lazycache_threshold: float = 0.15,
+    lazycache_threshold: float = 0.0,
 ) -> np.ndarray:
     return run_stage2_context_window_scail2_on_gpu(
         ref_image_np=ref_image_np,
@@ -398,7 +398,7 @@ def run_scail2_on_h200_zerogpu(
     distill_lora_strength: float,
     dpo_lora_strength: float,
     seed: int,
-    lazycache_threshold: float = 0.15,
+    lazycache_threshold: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     t_s1 = time.time()
     stage1 = run_scail2_stage1_zerogpu(
@@ -789,7 +789,7 @@ def run_scail2_on_runpod_serverless(
     distill_lora_strength: float,
     dpo_lora_strength: float,
     seed: int,
-    lazycache_threshold: float = 0.15,
+    lazycache_threshold: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, str]:
     k, ep = resolve_runpod_creds(api_key, endpoint_id)
 
@@ -995,14 +995,14 @@ def import_studio_config_json(
     enable_fps_2x = bool(data.get("enable_fps_2x", target_fps == 16))
     start_sec = max(0.0, min(30.0, float(data.get("start_sec", 0.0))))
     duration_sec = max(0.0, min(15.0, float(data.get("duration_sec", 5.0))))
-    steps = max(4, min(20, int(data.get("steps", 6))))
-    lazycache_threshold = max(0.0, min(0.35, float(data.get("lazycache_threshold", 0.15))))
-    color_match_strength = max(0.0, min(0.80, float(data.get("color_match_strength", 0.35))))
+    steps = max(4, min(20, int(data.get("steps", 8))))
+    lazycache_threshold = max(0.0, min(0.35, float(data.get("lazycache_threshold", 0.0))))
+    color_match_strength = max(0.0, min(0.80, float(data.get("color_match_strength", 0.0))))
     sam3_video_prompt = str(data.get("sam3_video_prompt", "person"))
     sam3_image_prompt = str(data.get("sam3_image_prompt", "person"))
     sam3_max_objects = max(1, int(data.get("sam3_max_objects", 1)))
     turbo_mode = bool(data.get("turbo_mode", True))
-    distill_lora = max(0.0, min(1.2, float(data.get("distill_lora_strength", 0.85))))
+    distill_lora = max(0.0, min(1.2, float(data.get("distill_lora_strength", 0.65))))
     dpo_lora = max(0.0, min(1.2, float(data.get("dpo_lora_strength", 1.0))))
     pose_strength = max(0.3, min(1.5, float(data.get("pose_strength", 0.8))))
     cfg_val = max(1.0, min(7.0, float(data.get("cfg", 1.0))))
@@ -1407,14 +1407,14 @@ POSTMAN_SAMPLE_JSON = """{
     "start_sec": 0.0,
     "duration_sec": 5.0,
     "replace_mode": false,
-    "steps": 6,
+    "steps": 8,
     "cfg": 1.0,
     "pose_strength": 0.8,
     "flow_shift": 5.0,
-    "distill_lora_strength": 0.85,
+    "distill_lora_strength": 0.65,
     "dpo_lora_strength": 1.0,
-    "lazycache_threshold": 0.15,
-    "color_match_strength": 0.35,
+    "lazycache_threshold": 0.0,
+    "color_match_strength": 0.0,
     "keep_audio": true,
     "hd_upscale_sharpen": true,
     "seed": 42
@@ -1534,27 +1534,27 @@ with gr.Blocks(
                     value=5.0,
                 )
                 steps_input = gr.Slider(
-                    label="⚡ Node 331: Số bước Sampling (6 steps với LightX2V 0.85)",
+                    label="⚡ Node 331: Số bước Sampling (8 steps chuẩn sắc nét, chống bệt)",
                     minimum=4,
                     maximum=20,
                     step=1,
-                    value=6,
+                    value=8,
                 )
 
             with gr.Row():
                 lazycache_threshold_input = gr.Slider(
-                    label="🚀 Node 355: LazyCache Step-Skip (0.15 = tăng tốc ~1.4-1.6x | 0 = TẮT)",
+                    label="🚀 Node 355: LazyCache Step-Skip (chỉ dùng khi >=15 steps, 0=TẮT cho LightX2V 6-8 steps)",
                     minimum=0.0,
                     maximum=0.35,
                     step=0.05,
-                    value=0.15,
+                    value=0.0,
                 )
                 color_match_strength_input = gr.Slider(
-                    label="🎨 Node 357: Cân bằng màu LAB theo Ảnh gốc (0.35 = sáng & tươi, chống bệt)",
+                    label="🎨 Node 357: Cân bằng màu LAB theo Ảnh gốc (0.0=Màu nguyên bản, chỉ kéo nhẹ nếu thiếu sáng)",
                     minimum=0.0,
                     maximum=0.80,
                     step=0.05,
-                    value=0.35,
+                    value=0.0,
                 )
 
             with gr.Accordion("✂️ Cấu hình SAM 3.1 Matting (Nodes 275, 87, 320) & LoRA SCAIL-2 (Chuẩn rh_dump.json)", open=False):
@@ -1578,11 +1578,11 @@ with gr.Blocks(
                         value=True,
                     )
                     distill_lora_input = gr.Slider(
-                        label="Node 11: LightX2V Distill LoRA Strength (0.85 nét & tươi cho 6 steps)",
+                        label="Node 11: LightX2V Distill LoRA Strength (0.65 sắc nét, màu nguyên bản)",
                         minimum=0.0,
                         maximum=1.2,
                         step=0.05,
-                        value=0.85,
+                        value=0.65,
                     )
                     dpo_lora_input = gr.Slider(
                         label="Node 241: SCAIL-2 DPO LoRA Strength (Chuẩn 1.0)",

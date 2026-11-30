@@ -118,10 +118,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     cfg = float(inp.get("cfg", 1.0))
     pose_strength = float(inp.get("pose_strength", 0.80))
     flow_shift = float(inp.get("flow_shift", 5.0))
-    distill_lora_strength = float(inp.get("distill_lora_strength", 0.85))
+    distill_lora_strength = float(inp.get("distill_lora_strength", 0.65))
     dpo_lora_strength = float(inp.get("dpo_lora_strength", 1.0))
-    lazycache_threshold = float(inp.get("lazycache_threshold", 0.15))
-    color_match_strength = float(inp.get("color_match_strength", 0.35))
+    lazycache_threshold = float(inp.get("lazycache_threshold", 0.0))
+    color_match_strength = float(inp.get("color_match_strength", 0.0))
     enable_fps_2x = bool(inp.get("enable_fps_2x", False))
     seed = int(inp.get("seed", 42))
     if seed < 0:
