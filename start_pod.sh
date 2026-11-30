@@ -44,12 +44,12 @@ REQ_HASH="$(sha256sum /tmp/pod_requirements.txt | awk '{print $1}')"
 PY_VER="$(python3 -c 'import sys; print(f"{sys.version_info.major}{sys.version_info.minor}")')"
 HASH_FILE="/workspace/pydeps/.req_hash_py${PY_VER}"
 
-if [ -f "$HASH_FILE" ] && [ "$(cat "$HASH_FILE" 2>/dev/null || true)" = "$REQ_HASH" ] && python3 -c "import torch, diffusers, transformers, gradio, comfy_kitchen, sageattention" >/dev/null 2>&1; then
+if [ -f "$HASH_FILE" ] && [ "$(cat "$HASH_FILE" 2>/dev/null || true)" = "$REQ_HASH" ] && python3 -c "import torch, torchvision, diffusers, transformers, gradio, comfy_kitchen, sageattention" >/dev/null 2>&1; then
     echo "[POD-INIT] Persistent /workspace/pydeps cache HIT ($USER_SITE). Skipping pip install (0s)!"
-elif python3 -c "import torch, diffusers, transformers, gradio, comfy_kitchen, sageattention" >/dev/null 2>&1 && { [ -z "$USER_SITE" ] || [ ! -d "$USER_SITE/gradio" ]; }; then
+elif python3 -c "import torch, torchvision, diffusers, transformers, gradio, comfy_kitchen, sageattention" >/dev/null 2>&1 && { [ -z "$USER_SITE" ] || [ ! -d "$USER_SITE/gradio" ]; }; then
     echo "[POD-INIT] Pre-baked container dependencies + SageAttention detected. Skipping pip install (0s)!"
 else
-    python3 - <<'PYEOF' > /tmp/sys_constraints.txt
+    PYTHONPATH="" PYTHONNOUSERSITE=1 python3 - <<'PYEOF' > /tmp/sys_constraints.txt
 import importlib.metadata as m
 for pkg in ("torch", "torchvision", "torchaudio", "triton", "cryptography"):
     try:
@@ -60,15 +60,28 @@ PYEOF
     echo "[POD-INIT] Installing Python dependencies + SageAttention into /workspace/pydeps (pinning container torch/CUDA)..."
     if [ "$USE_USER_SITE" = "1" ]; then
         pip install --user --no-warn-script-location --prefer-binary --upgrade-strategy only-if-needed -c /tmp/sys_constraints.txt -r /tmp/pod_requirements.txt "gradio>=5.29.0,<6.0.0" "sageattention>=1.0.6"
-        rm -rf "$USER_SITE/torch" "$USER_SITE"/torch-*.dist-info \
-               "$USER_SITE/torchvision" "$USER_SITE"/torchvision-*.dist-info \
-               "$USER_SITE/torchaudio" "$USER_SITE"/torchaudio-*.dist-info \
-               "$USER_SITE/triton" "$USER_SITE"/triton-*.dist-info \
-               "$USER_SITE/nvidia" "$USER_SITE"/nvidia_*.dist-info
+        for core_pkg in torch torchvision torchaudio triton; do
+            if PYTHONPATH="" PYTHONNOUSERSITE=1 python3 -c "import ${core_pkg}" >/dev/null 2>&1; then
+                rm -rf "$USER_SITE/${core_pkg}" "$USER_SITE/${core_pkg}-"*.dist-info
+            fi
+        done
+        if PYTHONPATH="" PYTHONNOUSERSITE=1 python3 -c "import torch" >/dev/null 2>&1; then
+            rm -rf "$USER_SITE/nvidia" "$USER_SITE"/nvidia_*.dist-info
+        fi
     else
         pip install --prefer-binary --upgrade-strategy only-if-needed -c /tmp/sys_constraints.txt -r /tmp/pod_requirements.txt "gradio>=5.29.0,<6.0.0" "sageattention>=1.0.6"
     fi
-    python3 -c "import torch, diffusers, transformers, gradio, comfy_kitchen, sageattention; print('[POD-INIT] Verified pydeps | torch:', torch.__version__, '| CUDA:', torch.version.cuda)"
+    if ! python3 -c "import torchvision" >/dev/null 2>&1; then
+        echo "[POD-INIT] Installing torchvision matching container torch/CUDA..."
+        if [ "$USE_USER_SITE" = "1" ]; then
+            pip install --user --no-deps --no-warn-script-location --prefer-binary --index-url https://download.pytorch.org/whl/cu130 torchvision==0.24.1+cu130 || \
+            pip install --user --no-deps --no-warn-script-location --prefer-binary torchvision==0.24.1
+        else
+            pip install --no-deps --prefer-binary --index-url https://download.pytorch.org/whl/cu130 torchvision==0.24.1+cu130 || \
+            pip install --no-deps --prefer-binary torchvision==0.24.1
+        fi
+    fi
+    python3 -c "import torch, torchvision, diffusers, transformers, gradio, comfy_kitchen, sageattention; print('[POD-INIT] Verified pydeps | torch:', torch.__version__, '| torchvision:', torchvision.__version__, '| CUDA:', torch.version.cuda)"
     echo "$REQ_HASH" > "$HASH_FILE"
 fi
 
